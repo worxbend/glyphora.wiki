@@ -1,0 +1,1 @@
+Documentation is maintained in [`website/docs`](https://github.com/oleksandr-balyshyn/glyphora/tree/main/website/docs). Read the [styled guide](https://oleksandr-balyshyn.github.io/glyphora/) · [API reference](https://oleksandr-balyshyn.github.io/glyphora/api/) · [MIT license](https://github.com/oleksandr-balyshyn/glyphora/blob/main/LICENSE)
