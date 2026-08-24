@@ -26,11 +26,11 @@ private val users = Signal[LoadState[Vector[User]]](LoadState.Idle)
 Render each state in one place:
 
 ```scala
-def usersView(using ReactiveScope): Element = users.get match
+def usersView(using ReactiveScope, Theme): Element = users.get match
   case LoadState.Idle            => text("Press r to load users.").dim
-  case LoadState.Loading         => row(spinner(0), text(" loading…"))
+  case LoadState.Loading         => spinner("loading…")
   case LoadState.Ready(values)   => list(values.map(_.name), userList)
-  case LoadState.Failed(message) => text(s"Load failed: $message").color(Color.Red)
+  case LoadState.Failed(message) => text(s"Load failed: $message").fg(Color.Red)
 ```
 
 ## Run blocking work safely
@@ -57,6 +57,21 @@ Async.run(api.fetchReport()) { result =>
   report.set(result)
 }
 ```
+
+If the work itself throws, `Async.run` hands the throwable back to the render loop
+that armed the call. The runner absorbs it the way it absorbs any failing queued
+body — the app keeps running — and reports it when the app exits, as
+`RunnerError.QueuedTask` carrying the count and the stack traces. Take reporting over
+by putting an `AsyncErrorHandler` in scope:
+
+```scala
+given AsyncErrorHandler = AsyncErrorHandler.onRenderThread(error => failure.set(Some(error.getMessage)))
+```
+
+`AsyncErrorHandler.rethrow` throws on the worker thread instead. Avoid it in a
+terminal app: the JVM prints the stack trace to standard error, which is the tty the
+UI is drawn on, so the trace lands on top of the alternate screen and the frame diff
+never repaints over it.
 
 ## Schedule one-shot and repeating work
 
@@ -85,7 +100,6 @@ Set `RunnerConfig.tickRate` when the whole application benefits from a regular
 heartbeat:
 
 ```scala
-import io.worxbend.tui.runtime.RunnerConfig
 import scala.concurrent.duration.*
 
 override def config = RunnerConfig(tickRate = Some(100.millis))
@@ -96,16 +110,16 @@ override def onTick(): Unit =
   frame.update(_ + 1)
 ```
 
-Key, mouse, and tick handlers already execute on the render thread. A tick that
-changes no signal causes no dependent computation to change; keep expensive work
-out of `onTick` itself.
+Key, mouse, and tick handlers already execute on the render thread, as do `onStart`
+and `onStop`. A tick that changes no signal causes no dependent computation to
+change; keep expensive work out of `onTick` itself.
 
 ## Stopwatches and countdowns
 
 `Stopwatch` and `Timer` are caller-owned utilities advanced by the tick loop:
 
 ```scala
-import io.worxbend.tui.runtime.{RunnerConfig, Timer}
+import io.worxbend.tui.runtime.Timer
 import scala.concurrent.duration.*
 
 private val timer = Timer(30.seconds)
@@ -114,7 +128,7 @@ override def config = RunnerConfig(tickRate = Some(100.millis))
 
 override def onTick(): Unit =
   timer.tick(100.millis)
-  if timer.justExpired() then notify("Time is up", ToastLevel.Warning)
+  if timer.justExpired() then notify("Time is up", NoticeLevel.Warning)
 
 def timerView: Element = text(timer.formatted)
 ```
@@ -127,8 +141,6 @@ not repeat on every later tick.
 If a library owns its worker thread, marshal the callback manually:
 
 ```scala
-import io.worxbend.tui.runtime.RenderThread
-
 client.onMessage { message =>
   RenderThread.runOnRenderThread {
     messages.update(_ :+ message)
@@ -138,6 +150,35 @@ client.onMessage { message =>
 
 `runOnRenderThread` runs immediately when already on the UI thread and queues
 otherwise. `runLater` always queues for the next loop iteration.
+
+## When a continuation throws
+
+A queued continuation is your code, and your code throws — `result.toOption.get` on a
+failed request is enough. That no longer takes the app down: the render loop catches a
+non-fatal throwable from a queued body, reports it, and keeps draining, so the bodies
+queued behind it (a timer tick, a second in-flight request) still run in order.
+
+By default the runner accumulates these failures and returns them once the app has
+exited, as `Left(RunnerError.QueuedTask(QueuedTaskFailures(first, count)))`: `count` is
+how many bodies failed in total — a continuation that throws on every tick reports as
+the flood it was, not as one incident — and the later throwables are attached to
+`first` as suppressed exceptions, up to a bounded number, so their stack traces survive
+without a long-lived app hoarding them. If the backend then fails and ends the loop,
+`Left(RunnerError.Backend(error, queuedTasks))` carries the same report rather than
+erasing it.
+
+Install a handler to see each failure as it happens instead — reporting is then
+entirely yours, and `run` returns `Right` unless the backend itself failed. Keep the
+handler total: a handler that throws is not isolated, and takes the loop down with it.
+
+```scala
+override def config: RunnerConfig =
+  RunnerConfig(onTaskError = Some(error => lastError.set(Some(error.getMessage))))
+```
+
+The handler runs on the render thread, inside the drain, so it may set signals
+directly. Fatal errors (anything outside `scala.util.control.NonFatal`) still
+propagate and end the loop.
 
 ## Failure and lifecycle checklist
 

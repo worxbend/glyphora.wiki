@@ -66,8 +66,10 @@ rather than writing escape sequences into your log file.
 
 ## Does it work on Windows?
 
-The project compiles and tests on Windows in CI. Terminal behavior still depends on
-the emulator and JLine support; Windows Terminal is the recommended environment.
+Unknown — glyphora targets Linux and CI no longer builds or tests on Windows. Nothing
+in the toolkit is deliberately Linux-only, and JLine supports Windows, so it may well
+work; but nobody is checking, so treat it as unverified rather than supported. If you
+run it there, a report either way is welcome.
 
 ## Can widgets be tested without image snapshots?
 
@@ -75,9 +77,9 @@ Yes. Widgets render into a `Buffer`; string helpers expose normalized lines and
 text. `Pilot` covers full event/render loops and produces deterministic text screens
 for ordinary ScalaTest assertions.
 
-`Pilot` and `BufferAssertions` currently live in the repository's internal
-`test-support` module rather than a published Maven artifact. `HeadlessBackend` is
-part of the terminal module and can be driven directly downstream.
+`Pilot`, `BufferAssertions` and `GoldenFrames` ship as `io.worxbend::tui-test`, so add
+it in the test configuration only. `HeadlessBackend` is part of the terminal module and
+can be driven directly downstream.
 
 ## Why are Signal writes restricted to the render thread?
 

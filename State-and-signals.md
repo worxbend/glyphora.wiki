@@ -12,7 +12,7 @@ calls.
 ```scala
 private val count = Signal(0)
 
-def view(using ReactiveScope): Element =
+def view(using ReactiveScope, Theme): Element =
   text(s"Count: ${count.get}")
 
 // key/mouse/tick handler
@@ -23,7 +23,15 @@ While `view` runs, `count.get` subscribes its root reactive scope. `update` chan
 the value, marks that scope stale, and wakes the runtime. On the next pass the view
 reads the new value and widgets render a new buffer.
 
-Setting a signal to an equal value (using `==`) does not notify dependents.
+Setting a signal to an equal value does not notify dependents. Equality is `==`, with
+one deliberate exception: `Double` and `Float` are compared by total order, so a
+signal holding `0.0` *does* notice a set to `-0.0` (the sign carries direction in a
+scroll or velocity delta) and a signal holding `NaN` does *not* repaint on every
+rewrite of `NaN`. Both are IEEE-754 artefacts of using `==` as a change flag rather
+than anything a caller meant.
+
+The one case no comparison can catch is mutating a value in place and setting the same
+instance back — see below.
 
 ## Signal operations
 
@@ -64,7 +72,7 @@ private val visibleJobs = Computed {
   else jobs.get.filter(_.name.toLowerCase.contains(needle))
 }
 
-def view(using ReactiveScope): Element =
+def view(using ReactiveScope, Theme): Element =
   column(
     text(s"Filter: ${query.get}").dim,
     text(s"${visibleJobs.get.size} matching jobs"),
@@ -72,9 +80,30 @@ def view(using ReactiveScope): Element =
   )
 ```
 
-Long-lived computed values belong beside your signals, not inside `view`. If you
-create a short-lived `Computed`, call `.dispose()` when its owner goes away so its
-internal subscriptions are detached.
+Long-lived computed values belong beside your signals, not inside `view`. A
+`Computed` created inside a `view` body subscribes to its dependencies again on every
+evaluation and is never released on its own, so the source signal's subscriber set
+grows by one per frame. Hoist it out beside your signals, or call `.dispose()` when
+whatever owns it goes away. (`map`, below, needs neither.)
+
+`dispose` detaches; it does not close. Anything derived from a disposed computed is
+marked stale so it recomputes rather than freezing at its last value, and reading the
+disposed computed again simply re-attaches it.
+
+## Derive cheaply with map
+
+`signal.map(f)` returns a `Derived[B]`: a transparent view that applies `f` on every
+read and subscribes to nothing of its own. Reading one inside `view` subscribes the
+view to the underlying signal, not to a per-frame intermediate, so a `Derived` is
+safe to create inline and there is nothing to dispose:
+
+```scala
+def view(using ReactiveScope, Theme): Element =
+  text(count.map(n => s"$n items").get)
+```
+
+The trade is that `f` re-runs on each read. When the derivation is expensive enough
+to be worth caching, use a `Computed` — and give it an owner, as above.
 
 ## Conditional dependencies stay accurate
 
@@ -100,7 +129,7 @@ added. There is no dependency list to maintain.
 
 ```scala
 // Good: read state and compose elements.
-def view(using ReactiveScope): Element =
+def view(using ReactiveScope, Theme): Element =
   report.get match
     case Some(value) => reportPanel(value)
     case None        => text("No report loaded").dim
@@ -109,8 +138,8 @@ def view(using ReactiveScope): Element =
 // mutating signals, or constructing long-lived resources.
 ```
 
-Start side effects from a key/mouse handler, `onTick`, an app service, or an
-`Async` callback. See [Async work & timers](Async-work-and-timers).
+Start side effects from `onStart`, a key/mouse handler, `onTick`, an app service, or
+an `Async` callback. See [Async work & timers](Async-work-and-timers).
 
 ## The render-thread rule
 
@@ -123,14 +152,12 @@ Already safe:
 - `.onKey` / `.onKeyEvent` handlers;
 - `.onMouseEvent` handlers;
 - `KeyBindings` actions;
-- `onTick()`;
+- `onStart()`, `onTick()`, `onResize(size)`, `onStop()`;
 - completion handlers passed to `Async.run` and `Async.runCatching`.
 
 Callbacks owned by another thread must hop back:
 
 ```scala
-import io.worxbend.tui.runtime.RenderThread
-
 socket.onMessage { payload =>
   RenderThread.runOnRenderThread {
     messages.update(_ :+ payload)
@@ -158,14 +185,25 @@ override def bindings = KeyBindings(
   }
 )
 
-def view(using ReactiveScope): Element =
-  given Theme = theme
+def view(using ReactiveScope, Theme): Element =
   val _ = themeIndex.get // tracked read requests a new themed tree
   scaffold(statusBar = Some(statusBar(bindings)))(content)
 ```
 
-`theme` itself uses `.peek` because the explicit tracked read in `view` owns
-invalidation. The complete implementation is in the `showcase` example.
+There is no `given Theme` to declare. `view` receives the app's own `theme` as a
+`using` parameter, and every themed helper it calls — `statusBar`, `topBar`, `panel`,
+`markdown` — takes it from there, including helpers written as separate methods, as
+long as those carry `(using Theme)` too.
+
+`theme` itself uses `.peek`, and the tracked `themeIndex.get` in `view` is what owns
+invalidation. That split matters: `TuiApp.theme` is read once per frame *outside* the
+tracking scope, so changing what it returns does not by itself schedule a frame. If the
+theme switch is not on a key binding — a binding that consumes the key already earns a
+repaint — the tracked read is the only thing that makes the new palette appear.
+
+The complete implementation is in the `showcase` example, which switches on `Ctrl+T` and
+therefore leaves the tracked read out — keep it in your own app unless every path that
+changes the theme is a key binding.
 
 ## A practical state checklist
 
@@ -173,7 +211,8 @@ invalidation. The complete implementation is in the `showcase` example.
 - Read with `.get` in view code and `.peek` in handlers when you do not need to
   create a dependency.
 - Keep state values immutable and updates small.
-- Create long-lived `Computed` values outside `view`.
+- Create `Computed` values outside `view` (or dispose them when their owner goes
+  away); `map` is free to use inline.
 - Model async loading and errors as a single enum.
 - Marshal third-party callbacks to the render thread before writing.
 

@@ -11,6 +11,7 @@
 
 - [State & signals](State-and-signals)
 - [Layout & style](Layout-and-style)
+- [Responsive layouts](Responsive-layouts)
 - [Widget catalog](Widget-catalog)
 - [Mouse & focus](Mouse-and-focus)
 - [Unicode & accessibility](Unicode-and-accessibility)
@@ -23,6 +24,18 @@
 - [Async work & timers](Async-work-and-timers)
 - [Motion](Motion)
 - [Cookbook](Cookbook)
+
+## Recipes
+
+- [Live data & background work](Live-data-and-background-work)
+- [Tables & selection](Tables-and-selection)
+- [Charts, gauges & status](Charts-gauges-and-status)
+
+## Build a real app
+
+- [Build a process monitor](Build-a-process-monitor)
+- [Build a sensor dashboard](Build-a-sensor-dashboard)
+- [Build a load generator](Build-a-load-generator)
 
 ## Ship with confidence
 

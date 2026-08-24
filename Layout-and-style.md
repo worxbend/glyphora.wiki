@@ -42,6 +42,12 @@ explicit constraint only when the surrounding composition needs one.
 | `.minSize(8)` | at least 8 cells when solving | important compact content |
 | `.maxSize(30)` | no more than 30 cells | readable text or narrow controls |
 
+A percentage takes its share and leaves the rest as free space, which `flex` then
+positions — `row(a.percent(20), b.percent(60))` is 20/60 with a fifth of the axis
+unused, not 30/70. Percentages that *do* claim the whole axis absorb the rounding
+remainder between them, so `.percent(33)` three times fills the container exactly at
+every width rather than leaving a stray column at the right edge.
+
 Weighted fills make proportions clear without hardcoding terminal width:
 
 ```scala
@@ -71,10 +77,17 @@ For independent horizontal and vertical alignment, use `place`:
 place(
   width = 36,
   height = 5,
-  horizontal = Align.End,
-  vertical = Align.Start,
+  horizontal = Alignment.Right,     // right edge of the area
+  vertical = VerticalAlignment.Top, // top of the area
 )(toastPreview)
 ```
+
+Each axis is named in its own vocabulary. `horizontal` takes `Alignment` — the same
+`Left`/`Center`/`Right` enum that positions a `Block` title and a `Paragraph`'s text — and
+`vertical` takes `VerticalAlignment`, whose cases are `Top`, `Middle`, and `Bottom`.
+`Flex` — `Start`, `End`, `Center`, `SpaceBetween`, … — is a different question and stays:
+it says how leftover space is shared out among *many* children, not where *one* block
+sits.
 
 App-oriented presets cover frequent shapes:
 
@@ -82,6 +95,28 @@ App-oriented presets cover frequent shapes:
 sidebarLayout(navigation, content, sideWidth = 26)
 masterDetail(projectList, projectDetails, masterWidth = 32)
 ```
+
+## Pad inside a border
+
+A `panel` reserves blank cells between its border and its children:
+
+```scala
+panel("Summary")(summaryLines).padding(1)                        // the usual case
+panel("Summary")(summaryLines).padded(Padding.horizontal(2))     // columns only
+panel("Summary")(summaryLines)
+  .padded(Padding(left = 4, right = 1, top = 0, bottom = 0))     // each side named
+```
+
+`.padding(n)` is deliberately *not* `n` cells on all four sides. A terminal cell is about
+twice as tall as it is wide, so one blank row eats about twice the screen one blank
+column does, and a 24-row terminal cannot spare a row top and bottom as cheaply as an
+80-column one can spare a column. `.padding(n)` therefore reserves `n` rows above and
+below and `2 * n` columns either side — `Padding.proportional(n)` — which is what reads
+as an even margin. `Padding.zero`, `.uniform`, `.horizontal`, `.vertical` and
+`.symmetric(x, y)` name the other shapes.
+
+Padding is charged to the panel's measured height too, so a padded panel inside a
+`scrollView` still reports the rows it really occupies.
 
 ## Distribute leftover space
 
@@ -96,8 +131,13 @@ row(
 ```
 
 Available modes are `.center`, `.spaceBetween`, `.spaceAround`, `.spaceEvenly`, and
-`.flexEnd`. They matter only when space remains; a `.fill` child intentionally
-consumes that space first.
+`.flexEnd`, plus `.flex(mode)` and `.gap(cells)`. They matter only when space
+remains; a `.fill` child intentionally consumes that space first.
+
+These helpers exist only on `row` and `column` — the two containers that lay children
+out along an axis. Writing `text("x").center` is a compile error rather than a call
+that quietly does nothing. `.rounded` and `.doubleBorder` are typed the same way: they
+exist only on `panel`.
 
 ## Style elements fluently
 
@@ -107,16 +147,38 @@ shared widget:
 ```scala
 text("production")
   .bold
-  .color(Color.White)
-  .background(Color.Red)
+  .fg(Color.White)
+  .bg(Color.Red)
 
 panel("Audit log")(logView).rounded
-panel("Danger zone")(dangerView).doubleBorder.color(Color.Red)
+panel("Danger zone")(dangerView).doubleBorder.fg(Color.Red)
 ```
 
 The built-in modifiers are `.bold`, `.dim`, `.italic`, `.underline`, `.reverse`,
-`.color(...)`, and `.background(...)`. Use `.styled` when you need a complete
+`.fg(...)`, and `.bg(...)`. Use `.styled` when you need a complete
 `Style` transformation.
+
+`.fg`/`.bg` name the same two things `Style.withFg`/`withBg` do, and the same two things
+every other terminal toolkit calls them. On a `Style` the builders keep the `with`
+prefix, because `Style` is a case class whose fields are already called `fg` and `bg` and
+a field and a method cannot share a name.
+
+A `Style` also remembers what it was asked to turn *off*. `Style.Default.notBold` is
+not the same value as `Style.Default`: it carries "bold is cleared", so layering it
+over a bold base removes the bold instead of being ignored. That is what makes one
+element opt out of an inherited style:
+
+```scala
+withStyle(_.bold) {
+  column(
+    text("headline"),                  // bold, inherited
+    text("footnote").styled(_.notBold), // opts out
+  )
+}
+```
+
+The `not*` builders and the plain ones are last-call-wins in both directions:
+`.notBold.bold` is bold, `.bold.notBold` is not.
 
 Apply a base style to a whole subtree with `withStyle`:
 
@@ -135,7 +197,8 @@ cells directly.
 
 ## Build with themes, not scattered colors
 
-For application chrome and reusable components, draw from the ambient `Theme`:
+For application chrome and reusable components, take the `Theme` as a context
+parameter and draw the color from a semantic role:
 
 ```scala
 def deploymentStatus(name: String, healthy: Boolean)(using theme: Theme): Element =
@@ -143,10 +206,21 @@ def deploymentStatus(name: String, healthy: Boolean)(using theme: Theme): Elemen
   text(s"● $name").styled(_ => tone)
 ```
 
-`Theme.Dark`, `Theme.Light`, and `Theme.HighContrast` are built in. A custom theme is
-just a value containing semantic styles (`primary`, `accent`, `muted`, `error`,
-`warning`, `success`, `surface`, `border`, and `focus`). See [The app shell](The-app-shell)
-for live switching.
+That `(using theme: Theme)` is not ceremony: `view` receives the app's own theme (its
+signature is `def view(using ReactiveScope, Theme)`), and the compiler passes it down
+to helpers that ask for it. A helper that does *not* ask falls back to the library
+default and silently renders dark-theme colors in a light-theme app.
+
+`Theme.Dark`, `Theme.Light`, and `Theme.HighContrast` are built in. A custom theme is a
+value of semantic styles — `primary`, `accent`, `muted`, `error`, `warning`, `success`,
+`surface`, `border`, `focus` — plus the three grouped sub-palettes `loading`,
+`markdown`, and `syntax`. Several factories read them for you already: `panel` and
+`rule` frame themselves with `border`, `dialog` uses `primary` and `focus`, the whole
+progress-and-spinner family reads `loading`, and `markdown` renders through
+`markdown`. Every element that highlights a selected row — `list`, `tree`, `menu`,
+`selectionList`, `filePicker`, `directoryTree` — draws it in `focus`, focused or not,
+because the focus pass stamps the theme's cue onto the whole tree rather than onto the
+one element holding the keyboard. See [The app shell](The-app-shell) for live switching.
 
 ## Avoid common layout surprises
 
@@ -159,6 +233,9 @@ for live switching.
   rendering might otherwise move focus to a different positional index.
 - Deep fixed sizes fail on small terminals. Reserve fixed cells for chrome, then let
   primary content fill.
+- Constraints reflow, but they cannot decide that a layout has stopped working. When
+  a narrow terminal needs *different components* rather than smaller ones, branch on
+  size — see [Responsive layouts](Responsive-layouts).
 
 Next, browse the [Widget catalog](Widget-catalog) or assemble these pieces into
 [The app shell](The-app-shell).

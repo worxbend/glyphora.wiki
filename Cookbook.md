@@ -16,17 +16,16 @@ inside `view`.
 
 ```scala
 object Hello extends TuiApp:
-  def view(using ReactiveScope): Element =
+  def view(using ReactiveScope, Theme): Element =
     centered(36, 7) {
       panel("Hello")(
-        text("Welcome to glyphora").bold.color(Color.Cyan),
+        text("Welcome to glyphora").bold.fg(Color.Cyan),
         text("q quit").dim,
       ).rounded.onKey(Key.char('q')) { quit() }
     }
-
-  def main(args: Array[String]): Unit =
-    run().foreach(_ => ())
 ```
+
+`TuiApp` supplies `main`, so `object Hello extends TuiApp` is the whole program.
 
 Use `.onKey` for exact key/action pairs; use `.onKeyEvent` only when the handler must
 inspect modifiers or decide whether to consume.
@@ -64,7 +63,7 @@ private val query = TextInputState()
 private val selection = ListState()
 private val projects = Signal(Vector("atlas", "borealis", "glyphora"))
 
-def projectPicker(using ReactiveScope): Element =
+def projectPicker(using ReactiveScope, Theme): Element =
   val needle = query.value.trim.toLowerCase
   val visible = projects.get.filter(_.toLowerCase.contains(needle))
 
@@ -91,7 +90,7 @@ override def bindings = KeyBindings(
   binding("esc", "quit")(quit()),
 )
 
-def view(using ReactiveScope): Element =
+def view(using ReactiveScope, Theme): Element =
   scaffold(statusBar = Some(statusBar(bindings)))(content)
 ```
 
@@ -106,20 +105,20 @@ private def confirmDelete(name: String): Unit =
     centered(44, 8) {
       panel("Delete deployment?")(
         text(name).bold,
-        text("This cannot be undone.").color(Color.Red),
+        text("This cannot be undone.").fg(Color.Red),
         text("Enter confirm · Esc cancel").dim,
       ).rounded
         .onKey(Key.Enter) {
           delete(name)
           popScreen()
-          notify("Deployment deleted", ToastLevel.Success)
+          notify("Deployment deleted", NoticeLevel.Success)
         }
         .onKey(Key.Escape) { popScreen() }
     }
   })
 ```
 
-The modal removes the underlying view from tab order automatically.
+The modal removes the underlying view from tab order and from input routing automatically.
 
 ## Load data without blocking the UI
 
@@ -138,11 +137,11 @@ private def reload(): Unit =
     case Left(error)  => rows.set(LoadState.Failed(error.getMessage))
   }
 
-def rowsView(using ReactiveScope): Element = rows.get match
+def rowsView(using ReactiveScope, Theme): Element = rows.get match
   case LoadState.Idle            => text("Press r to load.").dim
-  case LoadState.Loading         => row(spinner(0), text(" loading…"))
+  case LoadState.Loading         => spinner("loading…")
   case LoadState.Ready(value)    => renderRows(value)
-  case LoadState.Failed(message) => text(s"Error: $message").color(Color.Red)
+  case LoadState.Failed(message) => text(s"Error: $message").fg(Color.Red)
 ```
 
 `Async.runCatching` performs work on a daemon worker and delivers the `Either` on the
@@ -165,7 +164,17 @@ private def stopPolling(): Unit =
 
 Make the component or screen that starts work responsible for canceling it.
 
+Two things this sketch leaves out, both of which bite in a real poller: `Async.every`
+fires for the first time *after* a full interval, so a screen armed this way is empty
+for fifteen seconds, and nothing here drops a slow response that arrives after a newer
+one. [Live data & background work](Live-data-and-background-work) covers both, plus where the poller must
+be started from.
+
 ## Sort, filter, and select tabular data
+
+> This recipe shows a `DataTable` over rows that do not change. When the rows are
+> replaced on a timer, sorting and selection need more than this — see
+> [Tables & selection](Tables-and-selection).
 
 ```scala
 import io.worxbend.tui.widgets.{DataTable, DataTableState}
@@ -224,8 +233,12 @@ def releaseNotes: Element =
   ).rounded
 ```
 
-`markdown` reports its height for the current width, so the two-argument
-`scrollView` can measure it automatically and show a scrollbar only when needed.
+The `Markdown` widget implements `tui-core`'s `Measured`, so it reports its wrapped
+height for the current width and the two-argument `scrollView` measures it automatically,
+showing a scrollbar only when needed. The same holds for any raw widget you drop in with
+`widget(...)`: implement `Measured` on it and the scroll view finds its full height. A
+widget that cannot report a height measures as exactly one viewport, which means it will
+not scroll at all — give that content an explicit `.length(n)` or pass `contentHeight`.
 
 ## Create and validate a case-class form
 
@@ -266,19 +279,19 @@ override def bindings = KeyBindings(
   }
 )
 
-def view(using ReactiveScope): Element =
-  given Theme = theme
+def view(using ReactiveScope, Theme): Element =
   val _ = themeIndex.get
   scaffold(statusBar = Some(statusBar(bindings)))(content)
 ```
 
 The explicit tracked read invalidates the tree; semantic theme roles repaint the
-chrome.
+chrome. There is no `given Theme` to declare — `view` receives the app's own theme as
+a `using` parameter and passes it on to every themed helper it calls.
 
 ## Add a countdown
 
 ```scala
-import io.worxbend.tui.runtime.{RunnerConfig, Timer}
+import io.worxbend.tui.runtime.Timer
 import scala.concurrent.duration.*
 
 private val timer = Timer(30.seconds)
@@ -287,7 +300,7 @@ override def config = RunnerConfig(tickRate = Some(100.millis))
 
 override def onTick(): Unit =
   timer.tick(100.millis)
-  if timer.justExpired() then notify("Time is up", ToastLevel.Warning)
+  if timer.justExpired() then notify("Time is up", NoticeLevel.Warning)
 
 def clock: Element = text(timer.formatted).bold
 ```
@@ -300,13 +313,13 @@ Call `timer.start()`, `stop()`, `toggle()`, or `reset()` from handlers.
 val backend = HeadlessBackend(Size(50, 10))
 val app = TodoApp()
 val pilot = Pilot.start(backend) {
-  val _ = app.runWith(backend)
+  app.runWith(backend)
 }
 
 pilot
   .waitForIdle()
   .typeText("ship docs")
-  .pressKey(KeyCode.Enter)
+  .press("enter")
   .waitForIdle()
 
 assert(pilot.screenText.contains("· ship docs"))
@@ -321,9 +334,9 @@ directly over the public `HeadlessBackend`. See [Testing](Testing).
 import io.worxbend.tui.core.*
 import io.worxbend.tui.widgets.Paragraph
 
-val raw = Paragraph(Text.raw("custom renderer"), wrap = true)
+val raw = Paragraph(Text.raw("custom renderer"), overflow = Overflow.Wrap)
 
-def view(using ReactiveScope): Element =
+def view(using ReactiveScope, Theme): Element =
   panel("Embedded")(widget(raw).fill).rounded
 ```
 

@@ -13,11 +13,14 @@ and the terminal never knows about signals.
 ```mermaid
 flowchart LR
   DSL["tui-dsl<br/>elements · focus · chrome"] --> Widgets["tui-widgets<br/>render · layout · input"]
-  Widgets --> Core["tui-core<br/>buffer · cells · style"]
-  Core --> Terminal["tui-terminal<br/>diff → ANSI"]
-  Runtime["tui-runtime<br/>signals · loop · effects"] --> Core
-  DSL --> Runtime
-  Macros["tui-macros<br/>compile-time derivation"] -. generated calls .-> DSL
+  DSL --> Runtime["tui-runtime<br/>signals · loop"]
+  DSL --> Terminal["tui-terminal<br/>diff → ANSI"]
+  DSL --> Core["tui-core<br/>buffer · cells · style · motion"]
+  DSL --> Macros["tui-macros<br/>compile-time derivation, no module deps"]
+  Widgets --> Core
+  Runtime --> Core
+  Runtime --> Terminal
+  Terminal --> Core
 ```
 
 Each arrow in the module graph is a real Mill dependency — nothing above `tui-core` reaches back
@@ -26,13 +29,13 @@ example, `tui-widgets` with a backend of your own, skipping the DSL entirely).
 
 | Module | What it owns | API reference |
 |---|---|---|
-| `tui-core` | `Buffer`/`Cell`, `Style`, `Layout` solver, `Widget` traits, event ADT, `CharWidth` (UCD-generated width table) | [tui-core](https://oleksandr-balyshyn.github.io/glyphora/api/core/) |
+| `tui-core` | `Buffer`/`Cell`, `Style`, `Layout` solver, `Widget` traits, event ADT, `CharWidth` (UCD-generated width table), the motion values `Progress`/`Easing`/`Tween`/`Spring`/`Effect` | [tui-core](https://oleksandr-balyshyn.github.io/glyphora/api/core/) |
 | `tui-terminal` | `Backend` trait, JLine 3 impl (diff flush, input decoding), `HeadlessBackend` | [tui-terminal](https://oleksandr-balyshyn.github.io/glyphora/api/terminal/) |
 | `tui-widgets` | every built-in widget — backend-agnostic, render-to-`Buffer` tested | [tui-widgets](https://oleksandr-balyshyn.github.io/glyphora/api/widgets/) |
-| `tui-runtime` | `Signal`/`Computed`, render thread, runner loop, `Effect` engine | [tui-runtime](https://oleksandr-balyshyn.github.io/glyphora/api/runtime/) |
+| `tui-runtime` | `Signal`/`Computed`, render thread, runner loop, tick clocks (`Stopwatch`/`Timer`) | [tui-runtime](https://oleksandr-balyshyn.github.io/glyphora/api/runtime/) |
 | `tui-dsl` | `TuiApp`, `Element` tree, focus/mouse routing, chrome presets, screens/toasts/palette | [tui-dsl](https://oleksandr-balyshyn.github.io/glyphora/api/dsl/) |
 | `tui-macros` | `deriveForm`/`bindAction` — compile-time only, keeps native-image reflect-config-free | [tui-macros](https://oleksandr-balyshyn.github.io/glyphora/api/macros/) |
-| `test-support` | `Pilot` driver + buffer assertions (not published; test-only) | — |
+| `tui-test` | `Pilot` driver, buffer assertions, golden frames — a test-only dependency (Scala package `io.worxbend.tui.testsupport`, repository directory `test-support/`) | — |
 
 ## tui-core
 
@@ -49,17 +52,47 @@ maximum-stability tier everything else builds on:
   sequences, flags, variation selectors) — generated from the Unicode Character
   Database by `tools/generate-width-table.py`.
 - **Layout**: `Constraint` (`Length`/`Percentage`/`Ratio`/`Min`/`Max`/`Fill`) and the
-  `Layout.split` solver.
-- **Widget traits**: `Widget`, `StatefulWidget[S]` — SAM-convertible.
+  `Layout.split` solver, plus `split2`…`split5`, which hand back a tuple so a
+  statically known arity is destructured instead of indexed.
+- **Widget traits**: `Widget`, `StatefulWidget[S]`. `Widget` has exactly one abstract
+  method, `render(area: Rect, buffer: Buffer): Unit`, so Scala's SAM conversion means a
+  **plain lambda is a complete widget** — there is no trait to implement, no base class,
+  and nothing to register:
+
+  ```scala
+  import io.worxbend.tui.core.*
+
+  val star: Widget = (area, buffer) =>
+    if !area.isEmpty then buffer.set(area.x, area.y, Cell("*", Style.Default))
+  ```
+
+  That value goes straight into a view with `widget(star)`, or into another widget's
+  `render` with `star.render(inner, buffer)`. `StatefulWidget[S]` is the same idea with
+  the caller-owned state passed in: `(area, buffer, state) => …`. Everything a widget
+  may do is in that signature — write cells inside `area`, and nothing else — which is
+  what makes rendering testable without a terminal.
+- **`Measured`**: the single contract for how much space a widget's content needs,
+  `heightAt(width)` / `widthAt(height)`. Both return an `Option`: `None` means *this
+  widget cannot say*, and a caller must treat that as unmeasurable rather than as a
+  size. The DSL's measurement pass asks through this, so a widget that can measure
+  itself needs no per-element wiring.
 - **Input events**: `Event` / `KeyEvent` / `MouseEvent` ADT, defined here (not in
   `tui-terminal`) so widgets stay backend-agnostic.
+- **Motion**: `Progress` (the one answer to *where is this animation at `elapsed`* —
+  a one-shot fraction, or a whole position in a repeating cycle), `Easing`, `Tween`,
+  `Spring`, and `Effect`, the post-render frame transform. All pure functions of a
+  time they are handed: they hold no clock, own no thread, and touch no terminal,
+  which is why they live down here where `tui-widgets` and `tui-runtime` can both
+  reach them. See [Motion](Motion).
 
 ```scala
 import io.worxbend.tui.core.*
 
 val buffer = Buffer(Rect(0, 0, 20, 3))
-val areas = Layout.vertical(1, Constraint.fill).split(buffer.area)
-buffer.setString(areas(0).x, areas(0).y, "Title", Style.Default.bold.withFg(Color.Cyan))
+// split2/split3/split4/split5 destructure a known arity into a tuple; `split` returns a Seq
+val (titleArea, body) = Layout.vertical(1, Constraint.fill).split2(buffer.area)
+buffer.setString(titleArea.x, titleArea.y, "Title", Style.Default.bold.withFg(Color.Cyan))
+buffer.setString(body.x, body.y, "Body", Style.Default)
 ```
 
 ## tui-terminal
@@ -70,11 +103,21 @@ The terminal backend layer. Everything above (`tui-runtime`, widgets, DSL) talks
 - **`Backend`** — raw mode, alternate screen, cursor visibility, mouse capture,
   diff-based `draw(buffer)`, `readEvent(timeout)`. All fallible operations return
   `Either[BackendError, A]`.
-- **`JLine3Backend`** — the production implementation over `org.jline:jline` 3.30.x,
-  pinned. Keeps a snapshot of the last flushed frame and writes only changed cells,
+- **`JLine3Backend`** — the production implementation over `org.jline:jline-terminal`
+  and `org.jline:jline-terminal-jni` 3.30.x, pinned. Those two rather than the
+  `org.jline:jline` bundle: this layer uses four JLine types and never asks JLine to
+  read a line, so the bundle's line reader, SSH server and telnet server are dead
+  weight in every downstream POM and every native image.
+  Keeps a snapshot of the last flushed frame and writes only changed cells,
   batched into one ANSI string per frame, with OSC 8 hyperlink transitions.
 - **`InputDecoder`** — ANSI/CSI/SS3/SGR-mouse decoder, injected with a plain
   `read(timeoutMillis) => Int` function so it is fully unit-tested without a TTY.
+  The two key vocabularies it decodes into — the kitty keyboard protocol's code
+  points (`KittyKeys`) and the legacy `CSI n ~` numbers (`CsiKeys`) — are separate
+  lookup tables, so they can be read against their specifications on their own.
+- **`FrameEncoder`** — the pure buffer-diff-to-ANSI step `JLine3Backend.draw` uses.
+  It takes the previous and the next frame and returns one string, so the
+  cursor/style/hyperlink carry-over rules are unit-tested without a terminal.
 - **`HeadlessBackend`** — in-memory backend for the `Pilot` end-to-end test harness.
 
 The trait is deliberately JLine-free: a fake backend can implement it without
@@ -87,6 +130,12 @@ Every built-in widget. Depends only on `tui-core` — widgets are
 backend-agnostic and render into a `Buffer`, nothing else. See the full
 [Widget catalog](Widget-catalog).
 
+Animated widgets take an elapsed `FiniteDuration` rather than a frame counter, so a
+frame is a pure function of its inputs: nothing is retained between renders, a test
+can draw any moment directly, and an animation looks the same whatever tick rate the
+app runs at. Sub-cell drawing — braille and half-block — goes through one shared bit
+table (`SubCell`), used by both the `Canvas` painter and the shape spinners.
+
 ## tui-runtime
 
 The mid-level framework tier:
@@ -98,7 +147,16 @@ The mid-level framework tier:
   `runOnRenderThread`, `runLater`. `Signal.set` asserts it.
 - **`Runner` / `TerminalRunner` / `Frame` / `RunnerConfig`** — the event/render loop:
   terminal setup/teardown, diff-driven redraws, tick emission, resize handling.
-- **`Effect`** — the post-render motion engine. See [Motion](Motion).
+- **`Stopwatch` / `Timer` / `TickDriven`** — caller-owned tick clocks, the thing
+  that supplies the `elapsed` `tui-core`'s motion values are pure functions of.
+
+`tui-dsl` adds `AnimationClock` on top of these: a signal of elapsed time republished
+each tick, which the animated elements read. Because that read is tracked, a view
+subscribes to the clock only while it actually renders an animation. The elapsed
+*value* is measured from process start, so several runners in one JVM agree on what
+time it is, but the `Signal` carrying it belongs to one render loop — a signal's
+subscriber set is confined to a single render thread, so two runners sharing one
+signal would race on it and silently lose subscriptions.
 
 ## tui-dsl
 
