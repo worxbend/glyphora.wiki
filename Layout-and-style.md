@@ -72,6 +72,26 @@ centered(42, 9) {
 }
 ```
 
+### Align one row of text on its own
+
+`Alignment` also travels *inside* a block of text: a `line(...)` can say where that single
+row sits, and it wins over whatever the widget drawing it was told to do. That is what a
+label-on-the-left, total-on-the-right row wants, with no hand-counted padding between them:
+
+```scala
+column(
+  line(span("Deployments")).leftAligned,
+  line(span("42 healthy"), span("  ")).rightAligned,
+  line(span("updated 12s ago")).centered,
+)
+```
+
+The builders are `leftAligned`, `centered`, `rightAligned`, and `aligned(Alignment.Right)`
+when the choice is computed rather than written out. A line that sets none of them keeps
+the old behaviour: it is placed the way the surrounding widget was told to place it. The
+offsets are measured in terminal columns via `CharWidth`, so a CJK or emoji line lands
+where it looks like it should rather than where its character count would put it.
+
 For independent horizontal and vertical alignment, use `place`:
 
 ```scala
@@ -131,6 +151,51 @@ This is the mechanism the toolkit's own overlays are built from — a toast is a
 inside a `positioned` box, which is how the stack can sit against the right edge with
 every row a different width.
 
+## Escaping a pane: `portal(…)`
+
+Clipping is the right behaviour for an overlay that belongs to its pane, and the wrong
+behaviour for a dropdown. A context menu opened from a table row inside a bordered
+`panel` is taller than the space left below that row, so a `positioned` menu is cut off
+at the panel's border and the user sees half a menu.
+
+`portal(…)` takes the same four numbers as `positioned` and the same offset origin, but
+instead of painting inside the pane it hands the box to the frame root, which draws it
+after the entire tree. The result is clipped only by the terminal, so it paints over the
+border, over a neighbouring pane, and over anything else the frame already drew:
+
+```scala
+val menuState = MenuState()
+val menuOpen  = Signal(false)
+
+def view(using ReactiveScope, Theme): Element =
+  panel("Deployments")(
+    column(
+      deploymentTable,
+      if menuOpen.get then
+        portal(dx = 12, dy = 4, width = 22, height = 6)(
+          layers(clear(), menu(menuEntries, menuState)(runAction)),
+        )
+      else spacer().length(0),
+    ),
+  )
+```
+
+Which of the three overlay primitives to reach for:
+
+- `positioned` — the overlay belongs to its pane and should be trimmed at its edge.
+- `portal` — the overlay is anchored *inside* a pane but must spill past it.
+- `layers` — the overlay covers the whole screen anyway (a modal dialog, a splash).
+
+Two details are worth knowing. Portals paint in the order they were rendered, all of them
+above the tree, and a portal inside portal content is drawn above the portal containing
+it — so a submenu lands over its menu. And the content is still an ordinary child for
+event routing, focus order and measurement: a `menu` inside a portal is clicked and
+tabbed to exactly where it is drawn, with no extra wiring.
+
+`portal` only escapes its pane inside a running `TuiApp`, because the frame root is what
+draws the queued content. Rendering the element by hand in a construction test falls back
+to `positioned`'s clipped behaviour rather than drawing nothing.
+
 ## Pad inside a border
 
 A `panel` reserves blank cells between its border and its children:
@@ -138,6 +203,7 @@ A `panel` reserves blank cells between its border and its children:
 ```scala
 panel("Summary")(summaryLines).padding(1)                        // the usual case
 panel("Summary")(summaryLines).padded(Padding.horizontal(2))     // columns only
+panel("Summary")(summaryLines).padded(Padding.left(2))           // one side only
 panel("Summary")(summaryLines)
   .padded(Padding(left = 4, right = 1, top = 0, bottom = 0))     // each side named
 ```
@@ -148,10 +214,78 @@ column does, and a 24-row terminal cannot spare a row top and bottom as cheaply 
 80-column one can spare a column. `.padding(n)` therefore reserves `n` rows above and
 below and `2 * n` columns either side — `Padding.proportional(n)` — which is what reads
 as an even margin. `Padding.zero`, `.uniform`, `.horizontal`, `.vertical` and
-`.symmetric(x, y)` name the other shapes.
+`.symmetric(x, y)` name the other shapes, and `.left`, `.right`, `.top` and `.bottom`
+pad a single side — worth using, because the case class takes `(left, right, top,
+bottom)` rather than the CSS order, so a positional `Padding(2, 0, 0, 0)` is easy to
+write for the wrong side.
 
 Padding is charged to the panel's measured height too, so a padded panel inside a
 `scrollView` still reports the rows it really occupies.
+
+## Choose which sides have a border, and where the captions sit
+
+A `panel` frames all four sides by default. `.borders(sides)` picks which ones are
+actually drawn, and `.borderless` drops the frame while keeping the padding, the flex
+layout and the children:
+
+```scala
+panel("Filters")(filterList).borders(Borders.Right)      // a column separator
+panel(header).borders(Borders.Top | Borders.Bottom)      // a horizontal band
+panel("Group")(members).padding(1).borderless            // grouping, no frame
+```
+
+`Borders.Top`, `.Right`, `.Bottom`, `.Left`, `.All` and `.None` combine with `|`. Corner
+glyphs appear only where two drawn sides meet, so a half-framed panel has no dangling
+corners, and the measured height charges only the sides that are drawn — a
+`Borders.Top` panel reserves one row of chrome, not two.
+
+Captions live in border cells, so they never cost a content row and never widen the box
+(an over-long one is clipped). The top caption starts at the left and the bottom one at
+the right; `.titleAligned(...)` and `.titleBottomAligned(...)` move them:
+
+```scala
+panel("Settings")(body).titleAligned(Alignment.Center)
+panel("Queue")(body).titleBottom("3 pending").titleBottomAligned(Alignment.Left)
+```
+
+`title` and `titleBottom` take a plain `String` and paint it in one style. For a caption
+made of differently-styled runs — or simply a third and fourth caption — use `.titles`,
+which takes `BlockTitle` values, and a `BlockTitle` carries a `Line`:
+
+```scala
+panel("build")(body).titles(
+  BlockTitle.top(Line(Seq("ok ".styled(identity), "2 warnings".styled(_.fg(Color.Yellow))))),
+)
+```
+
+Captions sharing a border *and* an alignment are drawn as one run separated by a single
+space, in the order given, with `title`/`titleBottom` first.
+
+## Wrap and align text
+
+`text(...)` cuts a line off at the right edge of its area by default, and starts every
+line at the left edge. Two families of builders change that:
+
+```scala
+column(
+  text("A long paragraph of prose that should fill the pane.").wrapped,
+  text("Centered heading").centered,
+  text("42").rightAligned,
+)
+```
+
+- `.wrapped` breaks an over-long line onto further rows; `.clipped` restores the
+  default. Breaks happen at grapheme-cluster boundaries, so a wide CJK character, an
+  emoji, or a letter with a combining accent is never split down the middle.
+- `.centered`, `.rightAligned`, and `.aligned(Alignment.Left)` position each line
+  inside the area's width.
+
+Wrapping also changes what the element claims from its container. A clipping text
+claims exactly the box its longest line measures; a wrapping one claims the full width
+it is offered, and its height is then measured from that width — which is what lets a
+wrapped paragraph size a `scrollView` or an auto-height container correctly. For text
+taller than the space available, put it in a `scrollView`: the element itself paints
+what fits and nothing more.
 
 ## Distribute leftover space
 
@@ -176,6 +310,91 @@ children out along an axis. (A `panel` stacks its children with the same widget 
 that quietly does nothing. `.rounded` and `.doubleBorder` are typed the same way: they
 exist only on `panel`.
 
+## Give list rows a stable identity
+
+Focus is positional by default. The framework remembers "focus is on the third
+focusable"; insert a row at the top of a list and the third focusable is now a different
+row, so the highlight appears to jump. `each(items)(keyOf)(render)` renders one element
+per item and stamps each with a `.key` derived from the item itself:
+
+```scala
+// positional — inserting a process at the top moves the highlight to a different process
+column(processes.map(processRow)*)
+
+// keyed — the highlight stays on the process it was on
+column(each(processes)(_.pid.toString)(processRow)*)
+```
+
+It returns a plain `Seq[Element]`, so it splices into whichever container you want:
+`column(each(…)*)`, `row(each(…)*)`, `panel("Processes")(each(…)*)`.
+
+Keys must be unique within one frame, and must identify the *item* — a database id, a
+process id, a file path — not its index, which is the positional identity this replaces.
+Two children sharing a key re-anchor focus to the first of them. When two lists in one
+view could derive the same keys, `each(items, "left")(…)(…)` prefixes them.
+## Paint the gaps a split leaves
+
+`Layout.split(area)` hands back one rectangle per constraint. `splitWithSpacers(area)`
+hands back those same rectangles *and* the empty rectangles between and around them —
+one more spacer than there are segments, in the order "space before the first segment,
+space between each pair, space after the last":
+
+```scala
+import io.worxbend.tui.core.*
+import io.worxbend.tui.widgets.{Block, Borders, Rule}
+
+val (panes, gaps) = Layout.horizontal(0.5, 0.5).copy(spacing = 1).splitWithSpacers(buffer.area)
+Block(borders = Borders.All).render(panes(0), buffer)
+Block(borders = Borders.All).render(panes(1), buffer)
+// gaps(1) is exactly the one-cell channel `spacing` opened between the two panes
+Rule(orientation = Direction.Vertical).render(gaps(1), buffer)
+```
+
+This is the primitive behind a draggable splitter, a ruled grid, or a drop shadow: the
+solver already worked out where the gap is, so a caller no longer redoes that arithmetic
+and no longer risks disagreeing with it. The gaps come from the segments *after* they
+were placed and clipped, so a layout whose constraints overrun the area reports the room
+that is really on screen rather than the room it wished for.
+
+A zero-extent spacer is normal, not an error — it is what adjacent segments with no
+spacing produce, and every widget renders an empty rectangle as nothing, so there is
+nothing to special-case. A layout with no constraints returns no segments and no
+spacers.
+
+## Share a border between two blocks
+
+Two bordered blocks placed next to each other draw two border lines that sit side by
+side — a doubled-up seam down the middle. The usual fix in a terminal UI is to let them
+*share* one column, so the right block's left border lands exactly on the left block's
+right border. That is what `Spacing.Overlap` does:
+
+```scala
+import io.worxbend.tui.core.*
+import io.worxbend.tui.widgets.{Block, Borders}
+
+val (left, right) = Layout
+  .horizontal(Constraint.Length(10), Constraint.Length(10))
+  .spaced(Spacing.Overlap(1))
+  .split2(buffer.area)
+
+Block(borders = Borders.All).render(left, buffer)
+Block(borders = Borders.All).render(right, buffer)
+```
+
+Two ten-wide blocks then occupy nineteen columns rather than twenty, and column 9 holds
+one vertical line instead of two.
+
+`Spacing` has two cases and no sign convention: `Gap(n)` inserts `n` empty cells between
+segments — the same thing `Layout`'s `spacing` field has always done — and `Overlap(n)`
+pulls them together by `n`. A negative number in either case is clamped to zero, because
+the direction is carried by the case you picked, never by the sign of the number. That
+also means `Layout(…, spacing = -2)` still means "no spacing", as it always has; asking
+for an overlap is something you have to say out loud.
+
+An overlap can never place a segment outside the area, however deep it is or whichever
+`Flex` mode is in play. And `splitWithSpacers` reports every inner spacer as empty under
+an overlap: the shared cells belong to both neighbours, so they are not a gap.
+
 ## Style elements fluently
 
 Styling calls return a new element, so they chain naturally and never mutate a
@@ -189,11 +408,35 @@ text("production")
 
 panel("Audit log")(logView).rounded
 panel("Danger zone")(dangerView).doubleBorder.fg(Color.Red)
+panel("Now playing")(nowPlaying).thick
+panel("Preference")(body).borderType(userChoice)
 ```
 
+Four border glyph sets exist: the square default, `.rounded` (`╭─╮`), `.doubleBorder`
+(`╔═╗`), and `.thick` (`┏━┓`), which gives the same emphasis as a double border in one
+heavy stroke rather than two thin ones. `.borderType(glyphs)` takes a `BorderType`
+value, for code that picks one from a theme setting or a `match` rather than writing it
+out. All four sets are one column wide, so the choice never changes how much room is
+left inside the box.
+
 The built-in modifiers are `.bold`, `.dim`, `.italic`, `.underline`, `.reverse`,
-`.fg(...)`, and `.bg(...)`. Use `.styled` when you need a complete
-`Style` transformation.
+`.blink`, `.hidden`, `.crossedOut`, `.fg(...)`, and `.bg(...)`. Each has a negative
+form — `.notBold`, `.notDim`, `.notItalic`, `.notUnderline`, `.notReverse`, `.notBlink`,
+`.notHidden`, `.notCrossedOut`, `.withoutFg`, `.withoutBg` — which is how one element
+opts out of something an ancestor set. Use `.styled` when you need a complete `Style`
+transformation.
+
+Two of the attributes come with caveats. `.blink` is widely ignored, and switched off
+outright by some terminals and some accessibility settings, so never carry meaning in it
+alone. `.hidden` paints text in the background colour so it occupies its cells but cannot
+be read; it is not a security measure, because the characters are still in the terminal's
+buffer and are still copied by a selection.
+
+`Style` itself carries two more text attributes that no element shortcut exposes:
+`.blink` and `.rapidBlink`. They are separate escape codes (SGR 5 and SGR 6), not two
+names for one thing, which is why both exist — but terminal support is thin, most
+emulators render them identically, and several ignore both. Treat blinking as a hint and
+never as the thing that carries the meaning.
 
 `.fg`/`.bg` name the same two things `Style.withFg`/`withBg` do, and the same two things
 every other terminal toolkit calls them. On a `Style` the builders keep the `with`
@@ -217,6 +460,42 @@ withStyle(_.bold) {
 The `not*` builders and the plain ones are last-call-wins in both directions:
 `.notBold.bold` is bold, `.bold.notBold` is not.
 
+`Modifiers.All` is the whole set of text attributes in one value, so
+`style.without(Modifiers.All)` clears every attribute without naming the eight of them.
+The bitset operators are `a | b` (the flags set in either), `a.without(b)` (the flags in
+`a` that are not in `b`), and `a & b` (the flags set in both — for asking what two styles
+agree on).
+
+To drop *everything* an inherited style said, patch `Style.Reset` on top of it, or call
+`.reset` on the style, which is the same thing:
+
+```scala
+val themed = Style.Default.withFg(Color.Cyan).bold
+themed.patch(Style.Reset) // default-colored, unbold text
+themed.patch(Style.Default) // unchanged: Default is silent about every field
+```
+
+`Style.Reset` sets the foreground, background and underline color to `Color.Reset` (the
+terminal default) and records every text attribute as cleared, so all of that survives
+further layering. The two fields it leaves alone are `underlineStyle` and `link`, because
+`patch` reads `UnderlineStyle.None` and an absent link as "silent" rather than "off" —
+call `withUnderlineStyle(UnderlineStyle.None)` yourself to remove a curly underline.
+
+## Style factories
+
+For the common case of a style that sets one or two things, the `Style` companion has
+short factories. Each is exactly the builder chain beside it:
+
+| Factory | The same value as |
+| --- | --- |
+| `Style.fg(Color.Green)` | `Style.Default.withFg(Color.Green)` |
+| `Style.bg(Color.Black)` | `Style.Default.withBg(Color.Black)` |
+| `Style.of(Color.Green, Color.Black)` | `Style.Default.withFg(Color.Green).withBg(Color.Black)` |
+| `Style.mods(Modifiers.Bold)` | `Style.Default.bold` |
+
+They are plain methods rather than implicit conversions from `Color`, so a call site that
+passes a style always says the word `Style`.
+
 Apply a base style to a whole subtree with `withStyle`:
 
 ```scala
@@ -231,6 +510,401 @@ withStyle(_.withFg(Color.Cyan)) {
 Descendants can still add or override their own style. Raw `widget(...)` leaves and
 images intentionally ignore the element style because their renderer owns its
 cells directly.
+
+## Work with text values directly
+
+Underneath the elements are three plain immutable values from `tui-core`, and one
+`import io.worxbend.tui.dsl.*` reaches all of them. A `Span` is a run of characters plus
+one `Style`; a `Line` is a sequence of spans making up one terminal row; a `Text` is a
+sequence of lines.
+
+### Restyle a value you were handed
+
+All three answer `styled(transform)`, which runs every span's `Style` through the
+function and leaves the characters alone, so a value returned by a helper can be
+adjusted instead of taken apart and rebuilt:
+
+```scala
+val label = "OK".styled(_.withFg(Color.Green)) // a Span
+label.styled(_.bold)                           // green and bold
+Text.raw(body).styled(_.italic)                // every line italic
+```
+
+### Shorthands on strings
+
+Two or three transforms turn up in nearly every view, and spelling them out makes a row
+of text harder to read than the row itself. Each has a one-word name on a `String`, which
+gives back the same `Span` the long form does:
+
+```scala
+line("press ", "q".bold, " to quit")     // instead of "q".styled(_.bold)
+line("status: ", "down".fg(Color.Red))   // instead of "down".styled(_.withFg(Color.Red))
+```
+
+The shorthands are `bold`, `dim`, `italic`, `underline`, `reverse`, `crossedOut`, and the
+two colours `fg(color)` and `bg(color)`. They exist on the resulting `Span` too, so they
+chain — `"q".bold.fg(Color.Cyan)` — and each step layers onto the style the span already
+has rather than starting over from the default. Anything past this short list still goes
+through `styled`, which is the general form and is not going anywhere.
+
+`under(base)` layers the other way round: `base` goes *underneath* what each span already
+chose, so a span that set a colour keeps it and `base` fills in only what was left unset.
+That is the direction a theme colour travels:
+
+```scala
+Text.raw(body).under(theme.muted)
+```
+
+`patchStyle(style)` is `under` with the two layers swapped: the argument goes on top and
+wins wherever it says something, while everything it stays silent about survives. "Make
+this already-styled line italic without disturbing its colours" is one call:
+
+```scala
+line.patchStyle(Style.Default.italic)
+```
+
+All three methods reach into the *spans*, rewriting each one's `Style`, rather than
+setting a field. That is why they compose the way plain `Style` calls do.
+
+### Tint a whole row without touching its spans
+
+A `Line` also carries a base style of its own, which every span in it is drawn on top of.
+Setting it is one field replacement, no matter how many spans the line has:
+
+```scala
+val row = Line(Seq(Span.raw("cpu "), Span("94%", Style.Default.withFg(Color.Red))))
+row.withStyle(Style.Default.dim)   // the whole row is dim; "94%" is still red
+row.withStyleOf(_.bold)            // edit the base layer instead of replacing it
+Line.styled(spans, theme.muted)    // the same thing at construction time
+```
+
+Every character is resolved in three layers, each one laid over the last with
+`Style.patch`, so the innermost layer wins wherever it speaks and the outer layers show
+through wherever it says nothing:
+
+1. the widget's own style — `Paragraph`'s `style` argument, a table's cell style, and so on,
+2. then the `Line`'s `style`,
+3. then the `Span`'s `style`.
+
+In the example above the `"cpu "` span chose no colour, so it takes the line's dim; the
+`"94%"` span chose red and keeps it, while still picking up the dim the line set, because
+dim and a foreground colour are different settings and neither overrules the other. A
+line that never sets a base style has `Style.Default`, which sets nothing, so it renders
+exactly as it did before the layer existed.
+
+A `Text` carries the same layer one level further out, so a whole block can be tinted in
+one call, and it also carries a default alignment for its rows:
+
+```scala
+Text.raw(body).withStyle(theme.muted).centered
+Text.styled(rows, theme.muted)          // the base style at construction time
+```
+
+That makes the full cascade four deep — the widget's style, then the `Text`'s, then the
+`Line`'s, then the `Span`'s. A `Paragraph` given a `style` therefore no longer erases a
+style its `Text` was built with; it sits underneath it.
+
+Alignment resolves the same way, innermost first: a `Line`'s own alignment wins, failing
+that the `Text`'s, failing that the widget's `alignment` argument. So a block can be
+right-aligned as a whole while one heading inside it stays `leftAligned`.
+
+The difference from `patchStyle` is what gets changed. `withStyle` leaves the spans as
+they are and adds a layer beneath them, which is what you want for "this whole row is
+dim". `patchStyle` rewrites every span, which is what you want when the spans themselves
+must come out of the call carrying the new style — for example before handing them to
+something that reads `span.style` directly.
+
+### Show a secret without showing it
+
+`maskedInput` hides what a user is *typing*. For a secret that is merely displayed — in a
+paragraph, a table cell, a list row, a log line — wrap it in `Masked`:
+
+```scala
+val token = Masked(apiToken)        // hidden behind •
+val pin   = Masked(accountPin, "*") // or behind a mask of your choosing
+
+text(token.value)
+line("token: ", pin.toSpan)
+```
+
+`Masked` emits one mask glyph per grapheme cluster, so an emoji or an accented letter is
+hidden by exactly one character. Writing `"*" * secret.length` by hand does not: that
+counts UTF-16 code units, so it produces more mask characters than there are characters to
+hide, which both leaks the shape of the secret and misaligns the row. Its `toString` is
+the mask too, so a `Masked` that reaches a log line or an assertion message does not print
+the secret.
+
+This hides characters on a screen. It is not encryption: the original text is still in
+memory and still readable through `content`.
+
+### Walk text cell by cell
+
+A *grapheme cluster* is what a reader thinks of as one character: a base character plus
+whatever attaches to it, so `e` followed by a combining acute accent is one cluster, and
+so is a multi-code-point emoji. It is also the smallest thing a terminal cell can hold.
+
+`styledGraphemes(base)` on a `Span` or a `Line` steps through the text one cluster at a
+time, each one already carrying the style it will be drawn in — the span's own style
+layered over the `base` you pass, so nothing downstream has to resolve it again:
+
+```scala
+val cells = line.styledGraphemes(theme.body).toList
+cells.map(_.width).sum == line.width // always
+```
+
+Reach for it when you need per-cell information: working out which character a mouse click
+landed on, or writing a reflow rule the built-in wrapping does not cover. The returned
+iterator is stateful, single-use and owned by the calling thread — walk it once, and call
+the method again rather than storing one.
+
+### Build a value out of mixed pieces in one call
+
+When you already have all the pieces, `Line.of` and `Text.of` take them as arguments and
+promote the plain ones for you. `Line.of` accepts a `String` or a `Span` in any order and
+in any mixture; `Text.of` accepts a `String` or a `Line`:
+
+```scala
+Line.of("Name: ", "Remy".styled(_.bold))          // two spans, only the second styled
+Text.of("Summary", Line.of("ok ", failures))      // two rows
+```
+
+A plain string becomes an unstyled piece, and anything already built is taken exactly as
+it is — its style, and a line's alignment, come through untouched. The saving is the
+wrapper around every plain piece: the first line above would otherwise be
+`Line(Seq(Span.raw("Name: "), "Remy".styled(_.bold)))`.
+
+One difference to keep in mind: `Text.of` does **not** split on newlines. Each argument is
+exactly one row, so a `\n` inside one of the strings would end up inside a row, where it
+occupies no column but one cell and pushes the rest of that row a column out of place.
+`Text.raw` is the one that splits; pass strings that may contain newlines to that instead.
+
+### Build a value up a piece at a time
+
+These are immutable values, so nothing is pushed into them: each helper returns a copy and
+leaves the receiver alone. `Line.appended(span)` adds a span to the right of a row,
+`Text.appended(line)` adds a row below a block, and `appendedAll` does the same with a
+whole value. `Line.Empty` and `Text.Empty` are the identities to fold from:
+
+```scala
+val row = spans.foldLeft(Line.Empty)(_.appended(_))
+val doc = rows.foldLeft(Text.Empty)(_.appended(_))
+```
+
+`+` and `++` are the same two helpers as operators, for the short inline cases:
+`Span.raw("ok ") + count` makes a one-row `Line` out of two spans, `line + span` and
+`line ++ otherLine` extend a row to the right, and `text + line` and `text ++ otherText`
+add rows below. There is no operator for stacking two `Line`s vertically — that would give
+`+` two different axes depending on the type of its right-hand side — so write
+`Text(Seq(first, second))` when you mean "one above the other".
+
+`Text.appendedToLast(span)` extends the *last* row rather than starting a new one, and it
+owns the case that is easy to get wrong: a text with no rows at all has no last row, so
+one is started holding just that span. A text whose last row exists but is empty is not
+that case — the span joins that row and the row count does not change.
+
+### Read the characters back out
+
+`plainText` flattens a value back to an ordinary string with every style dropped — the
+text a user would copy out of the terminal. Use it for logging, clipboard payloads and
+test assertions:
+
+```scala
+val line = Line(Seq(Span("ok", Style.Default.withFg(Color.Green)), Span(" done", Style.Default)))
+line.plainText            // "ok done"
+Text.raw("a\nb").plainText // "a\nb"
+```
+
+`Text.plainText` joins the lines with `\n` and adds no trailing newline, so
+`Text.raw(s).plainText == s` for any `s` without a carriage return.
+
+Do not measure with it. `plainText.length` counts UTF-16 code units, which is not the
+number of terminal columns the text occupies: one CJK character is one code unit and two
+columns, and a combining accent is one code unit and no column at all. `width` is the
+accessor that answers in columns, and it goes through `CharWidth`.
+## Turn a style back into code
+
+When a cell assertion or a golden-frame comparison fails, the message shows the style it
+found — `Style(fg=Cyan, modifiers=Bold)`. That reads well, but you cannot paste it into
+the test as the expected value, because it is prose rather than an expression.
+
+`asSource` prints the same value as the code that builds it:
+
+```scala
+Style.Default.withFg(Color.Cyan).bold.asSource
+// "Style.Default.withFg(Color.Cyan).bold"
+
+Color.Rgb(1, 2, 3).asSource
+// "Color.Rgb(1,2,3)"
+```
+
+The builder order is fixed — colors, set modifiers, cleared modifiers, underline, link —
+so two equal styles always print the same text, whatever order they were built in, and
+the text always evaluates back to an equal style. `toString` stays what it was; this is a
+second formatter beside it, for pasting rather than reading.
+
+## Derive one color from another
+
+`Color` can compute related colors instead of making you type a second hex literal.
+`Color.lighten(c, amount)` and `Color.darken(c, amount)` fade toward white and black,
+`Color.mix(a, b, t)` blends two colors, and `Color.gradient(from, to, steps)` returns an
+evenly spaced ramp. Each one also reads as a method on the color itself —
+`accent.mixedWith(theme.surface, 0.3).darken(0.1)`.
+
+Fading toward white also drains the color out of a hue: a red lightened by 60% is
+noticeably pinker and greyer than the red it came from. When you want the *same* color
+at a different brightness, work in HSL — Hue (the angle on the color wheel, in degrees),
+Saturation and Lightness (both fractions from `0.0` to `1.0`):
+
+```scala
+val brand = Color.hex("#c83232").getOrElse(Color.Red)
+
+brand.withLightness(0.8)   // same hue, a pale tint of the brand color
+brand.withSaturation(0.2)  // same hue and brightness, nearly grey
+brand.rotateHue(180)       // the complementary color
+brand.asHsl                // (hue, saturation, lightness), for your own arithmetic
+```
+
+Evenly spaced hues at one saturation and lightness make a categorical palette — colors
+that are easy to tell apart but visually belong to one set, which is what a multi-series
+chart wants:
+
+```scala
+val seriesColors = Seq.tabulate(6)(i => Color.hsl(i * 60.0, 0.65, 0.55))
+```
+
+`Color.hsl` wraps the hue (`-30` and `330` are the same red) and clamps saturation and
+lightness, so generated palettes cannot produce an out-of-range color. `Color.toHsl(c)`
+is the inverse, and it answers for named and 256-color values too by going through their
+RGB approximation.
+
+The same distinction applies to ramps between two colors. `Color.gradient` interpolates
+each channel on its own, which is right for a fade toward a background — but halfway from
+red to cyan the channels cancel and you get a dead grey. `Color.gradientHsl` travels
+round the color wheel instead, taking the shorter arc, so every stop stays as saturated
+as its ends:
+
+```scala
+Color.gradient(Color.Rgb(255, 0, 0), Color.Rgb(0, 255, 255), 7)     // sags through grey
+Color.gradientHsl(Color.Rgb(255, 0, 0), Color.Rgb(0, 255, 255), 7)  // stays vivid
+```
+
+`Color.mixHsl(a, b, t)` is the single-point version, and both read as methods too —
+`a.mixedThroughHueWith(b, 0.5)` and `a.hueGradientTo(b, 7)`. When one end is a grey it
+has no hue to travel from, so the other end's hue is used for both and only saturation
+and lightness move; that is what stops a fade toward grey from swinging through red on
+the way.
+
+## Write a hex color the compiler checks
+
+`Color.hex("#ff8800")` returns an `Option`, because the string it is handed might come
+from a config file or a command-line flag and might be malformed. For a literal you typed
+yourself that `Option` is pure friction — every call site ends in `.get` — and a typo is
+still only found when that line happens to run.
+
+The `hex"…"` interpolator moves both to compile time:
+
+```scala
+import io.worxbend.tui.core.hex
+
+val brand = hex"#c83232"   // expands to Color.Rgb(200, 50, 50) — no Option, no parsing at runtime
+val short = hex"#f80"      // the three-digit form, same as Color.hex accepts
+```
+
+A malformed literal — `hex"#ff88"`, `hex"nothex"` — fails the build with an error naming
+the string, rather than returning `None` at runtime. Interpolating a value
+(`hex"#$computed"`) is rejected, because a value that is not known until the program runs
+cannot be checked while it is compiled; use `Color.hex(value)` there and handle the
+`None`. This is the one thing an application imports from `io.worxbend.tui.core`
+directly: it is a literal notation rather than a name any DSL signature mentions, so it is
+not part of the `io.worxbend.tui.dsl.*` re-export.
+
+## Check that text will be readable
+
+Accessibility guidance is written in *contrast ratios* — a number from 1 (two colors you
+cannot tell apart) to 21 (black against white). The Web Content Accessibility Guidelines
+ask for at least 4.5 for normal text, 3 for large text and interface elements, and 7 for
+their strictest level.
+
+`Color.contrastRatio(a, b)` computes it, and `Color.luminance(c)` gives the underlying
+perceived brightness on a 0-to-1 scale:
+
+```scala
+Color.contrastRatio(Color.White, Color.Black)   // 21.0
+Color.Cyan.contrastWith(Color.Black) >= 4.5     // the same check, read left to right
+```
+
+When the background is computed rather than chosen — a heat-map cell, a generated series
+swatch — `Color.readableOn(background)` returns whichever of black and white reads better
+on it:
+
+```scala
+val swatch = Color.hsl(hue, 0.65, 0.55)
+text(label).fg(Color.readableOn(swatch)).bg(swatch)
+```
+
+Two honest caveats. `readableOn` picks the better of two colors; it cannot promise the
+result clears a threshold, because a background near the middle of the range leaves
+neither black nor white far from it. And for the sixteen *named* colors the RGB a
+terminal actually paints is chosen by the terminal emulator, so a ratio involving them
+describes the palette this library assumes, not what a given terminal shows. Ratios
+between explicit `Color.Rgb` values — the Tailwind palette below, for instance — have no
+such caveat.
+
+## Reach for a ready-made palette
+
+The sixteen named colors (`Color.Red`, `Color.BrightBlue`, …) are whatever the user's
+terminal theme says they are. That is usually the right choice for chrome, because it
+follows the user's taste — but it means you cannot know what a chart series will
+actually look like, or whether the label on it will be readable. The alternative used to
+be picking hex literals by hand, which is design work.
+
+`tui-core` ships the Tailwind CSS default palette for exactly that gap: 22 hue ramps of
+eleven shades each, as fixed 24-bit colors that no terminal theme can change.
+
+```scala
+import io.worxbend.tui.core.palette.Tailwind
+
+val ok    = Tailwind.Emerald.c500
+val warn  = Tailwind.Amber.c500
+val panel = Tailwind.Slate.c800
+```
+
+The step numbers — `c50`, `c100`, `c200` … `c900`, `c950`, lightest to darkest — mean
+the same visual weight in every ramp, so swapping `Blue.c500` for `Amber.c500` keeps a
+design balanced. `shades.all` gives the eleven in order when the step is computed rather
+than written down, `shades.shade(500)` looks one up by its number (returning `None` for
+a step that is not in the ramp, rather than guessing a neighbour), and
+`Tailwind.ramp("emerald")` finds a ramp by its published lower-case name.
+`Tailwind.Black` and `Tailwind.White` are true black and white, again independent of the
+terminal theme.
+
+### The Material palette
+
+The same design work exists in a second published form, and it is here too: the Material
+Design 2014 palette, 16 hue ramps with accent shades, 3 without (`Brown`, `Gray`,
+`BlueGray`), plus its own `Black` and `White`.
+
+```scala
+import io.worxbend.tui.core.palette.Material
+
+val warn     = Material.Amber.c700
+val urgent   = Material.Red.a400 // an accent
+val surfaces = Seq(Material.BlueGray.c900, Material.BlueGray.c800, Material.BlueGray.c700)
+```
+
+A Material ramp runs `c50` to `c900` — ten steps, where a Tailwind ramp has eleven and
+carries a further `c950` — and `all`, `shade(step)` and the step-means-the-same-weight
+rule work exactly as they do there. `shade(950)` on a Material ramp is `None`, because
+that step is Tailwind's and not Material's.
+
+The four accents (`a100`, `a200`, `a400`, `a700`) are the part with no Tailwind
+counterpart. They are not extra steps of the ramp: they are deliberately more vivid than
+any ordinary shade, and Material uses them for the one thing on a screen that has to be
+noticed — a selection, an alert. As a surface or body colour they are exhausting, which
+is why `all` lists the ten ordinary shades and `accents` lists the four separately.
+
+Which palette to use is taste rather than capability. Material's ramps are warmer and its
+accents far more saturated, so a Material accent shouts where a Tailwind `c500` speaks.
 
 ## Build with themes, not scattered colors
 
@@ -258,6 +932,53 @@ progress-and-spinner family reads `loading`, and `markdown` renders through
 `selectionList`, `filePicker`, `directoryTree` — draws it in `focus`, focused or not,
 because the focus pass stamps the theme's cue onto the whole tree rather than onto the
 one element holding the keyboard. See [The app shell](The-app-shell) for live switching.
+
+## Colors from text, and back again
+
+A color does not have to be written in Scala. `Color.parse` reads the three
+spellings a configuration or theme file is likely to contain, and returns
+`Either[String, Color]` — a `Left` carries a message naming what it could not
+read, so a bad line is something your program reports rather than an exception
+it has to catch:
+
+```scala
+Color.parse("bright cyan")  // Right(Color.BrightCyan)
+Color.parse("#1e88e5")      // Right(Color.Rgb(30, 136, 229))
+Color.parse("214")          // Right(Color.Indexed(214))
+Color.parse("puce")         // Left("'puce' is not a color name, a hex color like #rrggbb, ...")
+```
+
+Names ignore case and the separators a hand-written name may carry, so
+`BrightRed`, `bright red`, `bright-red`, `light_red` and `brightred` are all the
+same color. `light` is accepted anywhere `bright` is; `grey`, `gray` and
+`dark grey` name `BrightBlack`, and `silver` names `White`.
+
+A run of one to three digits is always read as an xterm palette index, never as
+a hex color: `120` is `Indexed(120)`. Write the `#` when you mean the color
+`#120`.
+
+The `.render` method is the inverse — it writes a color in the spelling `parse`
+reads back, which is what you want when saving a theme rather than the
+compiler-generated `toString`:
+
+```scala
+Color.BrightBlue.render      // "BrightBlue"
+Color.rgb(255, 136, 0).render // "#ff8800"
+Color.Indexed(214).render     // "214"
+```
+
+Every string `.render` writes parses back to an equal color. The other direction
+is lossy, because many spellings name one color.
+
+For a table of palette constants written as hex literals, `Color.fromInt` is the
+total counterpart of `Color.hex`: it takes a packed `0x00RRGGBB` integer and
+always succeeds, so no `Option` has to be unwrapped to initialise a `val`.
+`Color.toInt` (or the `.packed` method) goes the other way.
+
+```scala
+val Surface = Color.fromInt(0x1e293b)
+val Accent  = Color.fromInt(0xf8fafc)
+```
 
 ## Avoid common layout surprises
 

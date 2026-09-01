@@ -28,6 +28,32 @@ panel("Custom control")(text("press Enter"))
   .onKey(Key.Enter) { activate() }
 ```
 
+## Choose where focus starts
+
+Focus starts on the first focusable in the tab order. `.autofocus` moves it to the
+element that asks:
+
+```scala
+column(
+  input(search, placeholder = "search").autofocus.key("search"),
+  list(results, resultState),
+)
+```
+
+It fires **once**, on the frame the element first appears in, and never again while the
+element stays in the tree. That is deliberate: an element that re-claimed focus every
+render would make `Tab` useless, because the next frame would take the keyboard straight
+back. The same rule makes it work for content that appears later — open a dialog whose
+default button carries `.autofocus` and the keyboard goes there as the dialog appears,
+then stays wherever the user puts it.
+
+`.autofocus` also opts the element into the tab order, the way `.focusable` does, so it
+works on a non-interactive element too. Pair it with `.key(...)`: "has this element
+appeared?" is answered by the focus key when there is one and by the element's position
+in the tab order otherwise, so an unkeyed autofocusing element that *moves* — because
+something above it appeared — reads as a new element and claims focus a second time. If
+two elements ask at once, the first in the tab order wins.
+
 ## Keep focus stable across changing trees
 
 Without an explicit key, focus is positional. Conditional content inserted before a
@@ -45,6 +71,35 @@ column(
 
 During the next focus pass glyphora finds the same key in the new tree and moves the
 focus index to it.
+
+## Move focus from application code
+
+The same key is how an app moves focus itself, alongside the `Tab` traversal and
+click-to-focus the framework does on its own:
+
+```scala
+binding("ctrl+s", "save") {
+  if !emailIsValid then
+    notify("that email address is not valid", NoticeLevel.Warning)
+    focusTo("email")      // put the cursor back on the offending field
+  else save()
+}
+```
+
+`focusTo(key)` answers `false` and changes nothing when no focusable carrying that key
+was in the frame the app last rendered — which is what happens when the element sits in
+a branch the view did not render, or when the key is misspelt. When it succeeds, the key
+is remembered, so focus then *follows* that element across later renders the way a
+`.key(...)` normally does.
+
+`clearFocus()` is the other direction: it leaves nothing focused at all, so no element
+renders with the focus cue and keys go straight past the tree to the app's bindings.
+`Tab` from there lands on the first focusable and `Shift+Tab` on the last. `focusedKey`
+reads back where focus currently is (`None` when the focused element is unkeyed, when
+focus was cleared, or when the app is not running).
+
+All three are no-ops outside a run, so calling one from a constructor is a `false`
+rather than a crash.
 
 ## Use concise handlers for exact keys
 
@@ -87,17 +142,51 @@ For the focused path, routing order is:
 This lets an input consume normal text and editing keys while a parent still handles
 `Escape` and the app still handles global commands.
 
+## Use concise handlers for one kind of mouse event
+
+Most mouse handling is "run this when the user clicks me", and writing that as a raw
+`onMouseEvent` means repeating a `kind` test and a `true`/`false` every time. There is a
+named builder for each kind, the mouse-side counterpart of `.onKey`:
+
+```scala
+row(text(label), text(count))
+  .onClick { select(row) }                          // a press (MouseEventKind.Down)
+  .onScroll(up = zoom.update(_ + 1), down = zoom.update(_ - 1))
+
+panel("Canvas")(canvasView)
+  .onClickAt(pos => selectedCell.set((pos.x, pos.y)))  // told which cell was pressed
+  .onHover(pos => hovered.set(Some(pos)))              // pointer moved, no button held
+  .onDrag(pos => stroke.update(pos :: _))              // pointer moved, button held
+  .onDragEnd(_ => commitStroke())                      // the button came back up
+```
+
+Each one consumes only the kind it names and hands every other kind to a handler already
+on the element, so several of them layer instead of the last one replacing the ones
+before it — the same rule `.onKey` follows. `onScroll` takes both directions together on
+purpose: a wheel that scrolls one way and not the other is a bug, and asking for both
+makes forgetting one impossible.
+
+Positions are absolute, zero-based terminal cells, the same coordinate space a `Rect`
+uses; an element that wants its own coordinate space subtracts its area's origin.
+
+`onHover` and `onDrag` depend on the terminal reporting motion. On terminals without
+any-motion reporting the element simply never hears one, so a hover cue must never be
+the only way to reach something.
+
+Reach for the raw `onMouseEvent` below when a handler needs the whole event — its
+keyboard modifiers, say — or when whether it consumes the event depends on the state.
+
 ## Handle custom mouse behavior
 
 `MouseEvent` carries a `Position` (the absolute terminal cell the pointer was over), a
-`MouseEventKind`, and keyboard modifiers:
+`MouseEventKind`, keyboard modifiers, and a `MouseButton`:
 
 ```scala
 panel("Canvas")(canvasView).onMouseEvent {
-  case MouseEvent(Position(x, y), MouseEventKind.Down, _) =>
+  case MouseEvent(Position(x, y), MouseEventKind.Down, _, MouseButton.Left) =>
     selectedCell.set((x, y))
     true
-  case MouseEvent(_, MouseEventKind.ScrollDown, _) =>
+  case MouseEvent(_, MouseEventKind.ScrollDown, _, _) =>
     zoom.update(value => math.max(1, value - 1))
     true
   case _ =>
@@ -105,11 +194,92 @@ panel("Canvas")(canvasView).onMouseEvent {
 }
 ```
 
-Kinds are `Down`, `Up`, `Drag`, `Moved`, `ScrollUp`, and `ScrollDown`. The position is
+Kinds are `Down`, `Up`, `Drag`, `Moved`, `ScrollUp`, `ScrollDown`, `ScrollLeft`, and
+`ScrollRight`. The last two are the horizontal wheel — what a sideways trackpad swipe
+sends. No built-in element consumes them, because no widget in this library scrolls
+sideways, so they bubble untouched all the way out and are yours to act on:
+
+```scala
+dataTable(columns, rows, tableState).onMouseEvent { event =>
+  event.kind match {
+    case MouseEventKind.ScrollLeft  => columnOffset.update(n => math.max(0, n - 1)); true
+    case MouseEventKind.ScrollRight => columnOffset.update(_ + 1); true
+    case _                          => false
+  }
+}
+```
+
+A vertical wheel notch over a list still moves its selection; a sideways one deliberately
+does not, because a swipe is not a row move. The position is
 in absolute screen cells and zero-based, the same coordinate space a `Rect` uses — so a
 handler that wants coordinates relative to its own area subtracts that area's origin
 (`event.position.x - area.x`). Custom widgets should compare the position with the
 element's known model, or use built-in interactive elements when possible.
+
+## Which button
+
+`MouseButton` is `Left`, `Middle`, `Right`, or `Unknown`. Matching on it is how an
+application tells a context-menu click apart from an ordinary one:
+
+```scala
+panel("Files")(fileList).onMouseEvent { event =>
+  event.button match {
+    case MouseButton.Right =>
+      contextMenuAt.set(Some(event.position))
+      true
+    case MouseButton.Middle =>
+      pasteSelection()
+      true
+    case _ =>
+      false
+  }
+}
+```
+
+`Unknown` is not a failure case — it is what the terminal reports when the event names no
+button at all. A wheel notch (`ScrollUp`/`ScrollDown`) presses nothing, and the legacy X10
+mouse encoding has one "some button came up" release code that does not say which button it
+was. Modern terminals negotiate the SGR encoding, which keeps the button identity on the
+release as well as the press, so a right-button drag-and-release reports `Right` throughout.
+
+Built-in click behavior — a `button`, a `checkbox`, a `toggle` — fires on `MouseButton.Left`
+only. A right-click over one of those controls is left unconsumed and keeps bubbling, so your
+own handler, or an ancestor's, can open a menu instead of the button firing underneath it.
+### One kind at a time
+
+Most handlers care about exactly one kind of action, and writing that as a `match` means
+remembering to return `false` for everything else — forget it and the element swallows
+the wheel and every drag. A set of builders does the matching for you. Each runs on its
+kinds and consumes them, and hands everything else to the handler the element already
+carried, so it keeps travelling:
+
+```scala
+panel("Canvas")(canvasView)
+  .onClickAt(position => selectedCell.set((position.x, position.y)))
+  .onScroll(up = zoom.update(_ + 1), down = zoom.update(_ - 1))
+```
+
+| Builder | Fires on |
+|---|---|
+| `.onClick` | a button press (`Down`), with no argument |
+| `.onClickAt` | the same press, told which cell it landed on |
+| `.onScroll` | a wheel turn — both directions are taken together, because a wheel that scrolls one way only is a bug |
+| `.onDrag` | motion with a button held (`Drag`) |
+| `.onDragEnd` | the release that ends a drag (`Up`) |
+| `.onHover` | motion with no button held (`Moved`) |
+
+`.onHover` only ever fires under all-motion tracking, which the backend requests when an
+app asks for it; under plain button-event tracking a terminal reports motion only while a
+button is down, so a hover cue must never be the only way to reach something.
+
+### Handlers compose
+
+Two `.onKeyEvent` or `.onMouseEvent` calls on one element both run. The most recently
+added goes first, and its `false` falls through to the one already there; the first
+`true` stops the chain. The per-kind builders follow the same rule, so they compose with
+each other and with a raw handler. That is what lets a helper hand back an element with a
+binding on it and a call site add a second binding without erasing the first.
+
 
 ## Built-in mouse behavior
 
@@ -154,11 +324,41 @@ underneath it. Focusable elements are resolved differently — by smallest cover
 which has no notion of z-order — so give an overlay's controls their own layer rather
 than relying on paint order to shadow a focusable beneath them.
 
+## Hover and all-motion tracking
+
+`Moved` — the pointer moving with **no** button held — is the one kind you do not get
+by default. A terminal reports only the mouse activity it has been asked for, and the
+default request is *button-event tracking*: presses, releases, the wheel, and motion
+only while a button is down. Under that setting a terminal never sends a hover, so
+`Moved` never arrives and `Drag` covers all motion you can see.
+
+Asking for `MouseCaptureMode.AllMotion` adds the terminal mode that reports every
+pointer movement over the window, which is what hover highlighting, tooltips and
+drop-target previews need:
+
+```scala
+backend.enableMouseCapture(MouseCaptureMode.AllMotion)
+```
+
+It is opt-in because it is not free: the terminal sends a report for every cell the
+pointer crosses, which costs nothing locally and is noticeable over a slow ssh link.
+`MouseCaptureMode.Buttons` is the default and is what the no-argument
+`enableMouseCapture()` requests.
+
 ## Backend support
 
 `TuiApp` and `JLine3Backend` negotiate mouse capture for you. A custom runner owns
 that backend lifecycle itself. Input decoding belongs in the backend—application
 code should never parse escape sequences.
+
+The backend asks the terminal for four modes: `1000` (press and release), `1002`
+(motion while a button is held), `1015` and `1006`. The last two are *encodings* — the
+original one writes each coordinate as a single byte and cannot name a column past
+223, so both of the newer forms are requested and a terminal that understands the
+better one (`1006`, which names which button was released) settles on it. Pixel
+reporting (`1016`) is deliberately not requested: its coordinates are pixels, and
+everything above the backend addresses cells. `MouseCaptureMode.AllMotion` adds mode
+`1003` on top.
 
 Headless tests can click exact cells and post any mouse kind. See
 [Testing](Testing#test-mouse-and-resize) for examples, and

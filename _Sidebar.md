@@ -10,6 +10,7 @@
 ## Fundamentals
 
 - [State & signals](State-and-signals)
+- [Component-local state](Component-local-state)
 - [Layout & style](Layout-and-style)
 - [Responsive layouts](Responsive-layouts)
 - [Widget catalog](Widget-catalog)

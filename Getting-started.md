@@ -12,7 +12,7 @@ and make two changes that exercise state, layout, styling, and keyboard commands
 
 :::caution Not on Maven Central yet
 
-`0.12.0` is tagged but has not been published, so the coordinates below will not
+`0.13.0` is not tagged or published yet, so the coordinates below will not
 resolve from a public repository. Until the first release lands, build the artifacts
 locally:
 
@@ -23,7 +23,7 @@ cd glyphora
 ```
 
 That publishes `tui-core`, `tui-terminal`, `tui-widgets`, `tui-runtime`,
-`tui-macros`, `tui-dsl` and `tui-test` at version `0.12.0` into your local Ivy cache
+`tui-macros`, `tui-dsl` and `tui-test` at version `0.13.0` into your local Ivy cache
 (`~/.ivy2/local`). Mill reads that cache by default. **sbt does not**, so an sbt build
 also needs
 
@@ -45,7 +45,7 @@ import mill.*, scalalib.*
 
 object app extends ScalaModule:
   def scalaVersion = "3.7.1"
-  def mvnDeps = Seq(mvn"io.worxbend::tui-dsl:0.12.0")
+  def mvnDeps = Seq(mvn"io.worxbend::tui-dsl:0.13.0")
 ```
 
 Put application sources under `app/src/`, then run them with `mill app.run` (or
@@ -56,7 +56,7 @@ Put application sources under `app/src/`, then run them with `mill app.run` (or
 ```scala title="build.sbt"
 scalaVersion := "3.7.1"
 
-libraryDependencies += "io.worxbend" %% "tui-dsl" % "0.12.0"
+libraryDependencies += "io.worxbend" %% "tui-dsl" % "0.13.0"
 ```
 
 Put application sources under `src/main/scala/`, then use `sbt run`.
@@ -114,7 +114,8 @@ TuiApp`? Because a test needs a *fresh* app for each scenario. `TuiApp` keeps it
 — the signals, the screen stack, any running effect — on the instance and never resets
 it between runs, so running the same object twice starts the second run holding
 whatever the first left behind. Splitting it lets [Testing](Testing) write
-`Pilot(CounterApp())` per test while the launcher still has its `object Counter`. The
+`Pilot.start(Size(40, 10))(CounterApp().runWith)` per test while the launcher still has
+its `object Counter`. The
 runnable twin of this app is [`examples/counter`](Examples).
 
 Run it in a terminal:

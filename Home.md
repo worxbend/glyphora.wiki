@@ -17,10 +17,10 @@ structured enough for dashboards, forms, file browsers, and full-screen tools.
 
 :::caution Not on Maven Central yet
 
-`0.12.0` is tagged but unpublished, so `io.worxbend::tui-dsl:0.12.0` will not resolve
+`0.13.0` is not tagged or published yet, so `io.worxbend::tui-dsl:0.13.0` will not resolve
 from a public repository. Clone the repository and run `./mill __.publishLocal`, which
 installs `tui-core`, `tui-terminal`, `tui-widgets`, `tui-runtime`, `tui-macros`,
-`tui-dsl` and `tui-test` at `0.12.0` into `~/.ivy2/local`; Mill reads that cache by
+`tui-dsl` and `tui-test` at `0.13.0` into `~/.ivy2/local`; Mill reads that cache by
 default, and sbt needs `resolvers += Resolver.defaultLocal`. Full instructions are in
 [Getting started](Getting-started#1-add-glyphora).
 
@@ -58,7 +58,8 @@ single `object`, for one reason: a test needs a fresh app for every scenario. `T
 keeps its state — signals, the screen stack, running effects — on the instance and
 never resets it between runs, so running one `object` twice starts the second run with
 whatever the first run left behind. Writing it as a class lets a test say
-`Pilot(CounterApp())` once per test while the launcher still gets its `object Counter`.
+`Pilot.start(Size(40, 10))(CounterApp().runWith)` once per test while the launcher
+still gets its `object Counter`.
 
 ## The mental model
 

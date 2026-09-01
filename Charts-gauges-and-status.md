@@ -41,6 +41,34 @@ Pin `max` to the metric's own scale, not to the data's. The trap is that autosca
 looks fine while you are watching one series — it only misleads once the reader starts
 comparing two frames, or two rows.
 
+`barChart` and `stackedBarChart` take the same `max`, and for the same reason: a stacked
+chart that autoscales to its tallest stack makes an unchanged column appear to shrink the
+moment a taller one arrives beside it. Pin both charts to one ceiling and their heights
+mean the same thing:
+
+```scala
+stackedBarChart(regions, max = Some(capacity))
+```
+
+## Pin the newest sample to the right edge
+
+A sparkline draws one column per data point. When the series is longer than the pane
+is wide, the default keeps the *oldest* points and clips the newest off the right —
+which is the wrong end for a live metric: the reading you care about is the one that
+disappears. `.rightToLeft` anchors the series to the other edge, so the latest sample
+always sits in the last column and history scrolls off the left:
+
+```scala
+sparkline(window).rightToLeft.max(peak)
+```
+
+Before this existed, a live pane had to trim the window by hand on every frame to keep
+the newest readings visible. It no longer does — pass the whole history and let the
+widget choose the window. The ceiling is still taken from the whole series, not from
+the visible columns, so the trace does not rescale itself the moment a peak scrolls
+off the left. `dualSparkline(upper, lower, SparkDirection.RightToLeft)` anchors both
+halves the same way.
+
 ## Carry doubles into a Long series
 
 `Sparkline` takes `Seq[Long]`, so a metric with decimals loses them on the way in.
@@ -56,10 +84,39 @@ of its true height and never moves.
 
 ## Draw a horizontal histogram
 
-`BarChart` drops any bar that does not fully fit, so a narrow terminal silently loses
+`barChart` drops any bar that does not fully fit, so a narrow terminal silently loses
 buckets off the right-hand edge. For a latency distribution the horizontal form is
 better regardless, because a bucket *range* needs about twelve characters of label and
-a vertical bar has nowhere to put them:
+an upright bar has nowhere to put them — under a three-column bar, "100-250ms" is drawn
+as "100".
+
+`horizontalBarChart(data)` is that layout: the bars grow rightwards, one row each by
+default (`horizontalBarChart(data, barHeight = 2)` makes them thicker), and the labels
+are right-aligned in a gutter down the left edge. The gutter is as wide as the longest
+name and never more than half the area, so the bars always keep half the width:
+
+```scala
+horizontalBarChart(buckets.map(bucket => bucket.label -> bucket.count))
+```
+
+Bars show a comparison; they do not show a magnitude. `showValues = true` — on
+`barChart` and `horizontalBarChart` alike — writes each bar's number beside its bar:
+above an upright bar, in the empty part of the track past the end of a sideways one. It
+goes *beside* the bar rather than inside it because a terminal cell carries one style,
+so a number drawn over a filled bar takes the bar's colours and can vanish into them. A
+number with nowhere to go — a bar already at the top of the area, or a number wider than
+its own bar — is left out rather than truncated, since half a number reads as a
+different number. The widget-level `BarChart` takes a `valueFormat: Long => String`,
+which is where a unit or a thousands separator belongs:
+
+```scala
+horizontalBarChart(rows, showValues = true)
+
+BarChart(rows, showValues = true, valueFormat = count => s"$count req")
+```
+
+Build the rows by hand instead when you want a number printed beside each bar, which
+the widget does not draw:
 
 ```scala
 private def histogramRows(buckets: Vector[LatencyBucket]): Seq[Element] =
@@ -109,6 +166,14 @@ widget(
 
 `widget(...)` is not an escape hatch you should feel bad about — it is the documented
 way down a tier, and the element layer is a convenience over exactly this.
+
+`marker` is the glyph a single dot is drawn with at `CanvasResolution.Cell`. The library
+names the ones it uses itself, so you can say which default you are replacing rather than
+retyping a literal: `Marker.Dot` (`•`, the chart and canvas default), `Marker.Circle`
+(`●`, heavier, the spinner default), `Marker.Block` (`█`, for a solid trail) and
+`Marker.Ascii` (`*`, for a terminal whose font has none of the others). Any glyph exactly
+one column wide works; anything wider is refused and drawn as `Marker.Dot` instead, so a
+two-column emoji cannot smear into the cell next door.
 
 ## Colour a bar by value
 

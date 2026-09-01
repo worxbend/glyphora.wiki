@@ -55,6 +55,93 @@ assert(cell.style.fg.contains(Color.Cyan))
 Keep style assertions focused on meaningful semantics; asserting every empty cell
 makes harmless renderer changes noisy.
 
+Every assertion this library throws is attributed to the line that called it, not to
+the helper that threw it — so a test comparing three frames reports which of the three
+failed, and jumping to the failure lands in the test rather than in `tui-test`.
+
+### Compare two whole frames
+
+Naming cells one at a time only catches the cells you thought to name. When the frame
+as a whole should be a known frame — style included — compare the two buffers:
+
+```scala
+val actual   = BufferAssertions.rendered(widget, width = 6, height = 1)
+val expected = BufferAssertions.buffered("ab    ")
+
+BufferAssertions.assertEquals(actual, expected)
+```
+
+`assertEquals` checks the area first, then every cell's symbol **and** `Style`. On a
+mismatch it fails with the differing positions and both cells, then prints both frames
+as text. `assertEquals(actual, expected, label)` writes `label` in front of the
+message, for a test that compares several frames in a row.
+
+`buffered("row", "row")` builds an expected frame from plain strings — as wide as the
+widest row's *display* width, so a row of ideographs sizes correctly — and
+`buffered(lines, base)` does the same from `core.Line`s, whose spans carry their own
+styles.
+
+`cellDifferences(actual, expected)` returns the differing positions with both cells, for
+a test that wants to assert on the *shape* of a difference ("only the selected row
+changed") rather than on a failure message.
+
+Which to reach for:
+
+| The test is about | Use |
+| --- | --- |
+| layout and content | `trimmedLines` / `text` |
+| styling too, on a frame small enough to write out | `assertEquals` + `buffered` |
+| a frame too large to write out by hand | `GoldenFrames` (glyphs only) |
+### Compare a whole buffer, style included
+
+Two buffers are equal when they cover the same area and hold the same cell — symbol
+*and* style — at every position. That makes a whole frame comparable in one assertion,
+which the text snapshots above cannot do: they recover symbols only, so a widget that
+lost its highlight still matches its expected text.
+
+Write the expected frame as a list of `Line`s and let `Buffer.withLines` size and paint
+it. Each span is drawn at its own style, and the buffer comes out as tall as the list
+and as wide as the widest line:
+
+```scala
+import io.worxbend.tui.core.{Buffer, Line, Style}
+
+val expected = Buffer.withLines(
+  Line.raw("Total"),
+  Line.styled("   42", Style.Default.bold),
+)
+
+assert(actual == expected)
+```
+
+When two frames differ, printing either one gives a dump built for exactly this moment
+instead of an object hash — the rows as quoted strings, then the position of each
+*change* of style (not one line per cell), then the columns hidden under the right half
+of a two-column grapheme:
+
+```text
+Buffer(area=Rect(0,0,5,2), content=[
+  "Total",
+  "   42",
+], styles=[
+  x: 0, y: 0, Style.Default
+  x: 3, y: 1, Style(modifiers=Bold)
+], hidden=[
+])
+```
+
+A `Buffer` is mutable, so this equality — and the matching `hashCode` — changes as a
+frame is rendered into it. Compare buffers that are finished, and never use one as a
+key in a map.
+
+### Walk a frame
+
+`buffer.foreach((x, y, cell) => …)` visits every cell in row-major order, and
+`buffer.foreachIn(region)(…)` restricts that to a rectangle, clipped to the buffer. The
+callback sees the raw grid, so the second column of a wide grapheme arrives as the
+blank it holds; skip it with `buffer.isContinuation(x, y)` when rebuilding what a
+terminal displays.
+
 ## Snapshot a whole frame
 
 Asserting on individual rows stops scaling once a screen has a border, a header, and
@@ -73,6 +160,18 @@ The name identifies a fixture on the test classpath at
 module being tested. On a mismatch the failure prints the expected and the actual
 frame in full, one after the other. A fixture that does not exist yet fails with an
 assertion telling you to record it.
+
+A whole running app is snapshotted the same way, without reaching for its last frame
+by hand:
+
+```scala
+pilot.press("tab").waitForIdle().assertGolden("form-focused")
+```
+
+`assertGolden` returns the pilot, so a snapshot sits in the middle of a chain of
+interactions. It fails, rather than matching an empty fixture, when the app has drawn
+nothing yet. `GoldenFrames.assertMatches(name, pilot)` is the same comparison written
+the other way round.
 
 ### A golden frame records glyphs, not styling
 
@@ -136,9 +235,24 @@ pilot.press("q")
 assert(pilot.awaitTermination())
 ```
 
+A test with no other use for the backend can let the pilot own it. `Pilot.start(size)`
+builds the `HeadlessBackend`, hands it to the block, and leaves it reachable afterwards
+as `pilot.backend`:
+
+```scala
+val app = CounterApp()
+val pilot = Pilot.start(Size(44, 8))(app.runWith).waitForIdle()
+```
+
+The block takes the backend as its parameter rather than closing over a `val`, which is
+what collapses the three lines above into one. It takes a function of the backend and
+not the application itself because `tui-test` is built on `tui-core`, `tui-terminal`
+and `tui-runtime` and on nothing above them — a `TuiApp` overload would point the
+dependency edge upward at `tui-dsl`.
+
 `press` takes **the same key specs `binding` takes** — `"q"`, `"ctrl+s"`,
-`"shift+tab"`, `"esc"`, `"f2"`, `"up"`, `"+"`. Both go through the one parser in
-`tui-core`, so a test presses the string the application was written against instead
+`"shift+tab"` (or its alias `"backtab"`), `"esc"`, `"f2"`, `"up"`, `"+"`. Both go
+through the one parser in `tui-core`, so a test presses the string the application was written against instead
 of a hand-translated `KeyEvent` that can drift away from it. Pass several specs to
 post several key events in order. A spec that does not parse throws
 `IllegalArgumentException` naming the spec and what is wrong with it, exactly as a
@@ -191,12 +305,17 @@ Scroll and drag have their own methods, so no test has to hand-build a `MouseEve
 
 ```scala
 pilot.scrollDown(20, 4).waitForIdle()          // one wheel notch; `times` posts several
+pilot.scrollLeft(20, 4).waitForIdle()          // horizontal wheel: `scrollLeft`/`scrollRight`
 pilot.drag(20, 4, 20, 9).waitForIdle()         // press, move, release
 pilot.mouseDown(20, 4).mouseMove(20, 9).mouseUp(20, 9).waitForIdle()
 ```
 
 `click` is exactly `mouseDown` followed by `mouseUp`. Each one takes an optional
-`modifiers` argument for a Ctrl- or Shift-click.
+`modifiers` argument for a Ctrl- or Shift-click, and an optional `button` argument
+(`MouseButton.Left`, `Middle`, or `Right`) for anything that is not an ordinary left
+click. `clickWith(x, y, MouseButton.Right)` is the down/up pair with a chosen button —
+the gesture to reach for when testing a context menu, since the built-in click behavior
+of a `button` or `checkbox` fires on the left button only.
 
 When an assertion has to wait for something other than the queue going quiet, use
 `waitUntil` rather than a sleep — it re-checks the condition, re-raises any failure the
@@ -209,6 +328,58 @@ pilot.waitForDraws(3)   // the app repainted at least three times
 
 Keep coordinates tied to a deliberate test layout and size. A test that clicks a
 magic coordinate in a changing screen is hard to maintain.
+
+## Send the bytes a terminal sends
+
+`press` builds a `KeyEvent` from a key spec and queues it, which never involves the
+input decoder. That leaves one thing untested: an application binding spelled
+`ctrl+s` and a decoder that turns the byte a terminal sends for Ctrl+S into some other
+key would both look correct on their own, and the app would still be dead in a real
+terminal. `sendBytes` closes that loop by running the code units through the
+production decoder:
+
+```scala
+pilot.sendBytes(0x13).waitForIdle()        // Ctrl+S, as a terminal sends it
+pilot.sendEscape("[A").waitForIdle()       // ESC [ A — the up arrow
+pilot.sendEscape("[?62;1;4c").waitForIdle() // a capability reply: decodes to no event at all
+```
+
+`sendEscape(body)` is `sendBytes` with the leading `ESC` supplied for you. The values
+are UTF-16 code units as a terminal reader hands them back, not UTF-8 bytes.
+
+One call is one decoder, so a sequence has to be sent whole: splitting a bracketed
+paste across two calls does not simulate a paste arriving in two reads, it makes the
+first call's decoder run out of input mid-paste. Use this for what a key spec cannot
+say — bracketed paste, SGR mouse reports, kitty-protocol keys — and for sequences whose
+correct handling is to produce nothing.
+
+## Paste, ticks, focus and interrupt
+
+A terminal reports more than keys, mouse and resizes, and each of the remaining
+reports has its own posting method:
+
+```scala
+pilot.paste("hello\nworld").waitForIdle()   // one bracketed paste, not N key events
+pilot.tick(3).waitForIdle()                 // three synthetic ticks
+pilot.focusLost().focusGained().waitForIdle()
+pilot.interrupt()
+assert(pilot.awaitTermination())
+```
+
+Two things a reader cannot guess from the names:
+
+- `paste` is a **different code path** from `typeText`. A terminal in bracketed-paste
+  mode hands the application the whole pasted string as one event, so the DSL routes it
+  to an element's paste handler instead of to its key handler. Type text to test the
+  keyboard; paste text to test the clipboard.
+- `tick(n)` needs **no tick rate on the app under test**. The runner injects ticks on a
+  clock when it is configured with one; posting them by hand instead means a test that
+  asks for ten ticks gets exactly ten, with no wall-clock timing anywhere in it.
+
+`interrupt()` is what reaches the application when `Ctrl+C` raises SIGINT. An app that
+does not consume it quits through its normal teardown, so the natural follow-up is
+`awaitTermination()`; an app that consumes it stays up, and the follow-up is
+`waitForIdle()` and an `isRunning` assertion.
 
 ## Assert style, not just glyphs
 
@@ -224,6 +395,30 @@ assert(pilot.cellAt(2, 0).style.modifiers.hasAny(Modifiers.Bold))
 `pilot.lastFrame` is the whole `Buffer` for a sweep across rows; `cellAt(x, y)` is the
 single cell. Both fail the test if nothing has been drawn yet, rather than returning
 an empty frame that an assertion would pass against for the wrong reason.
+
+## Assert where the hardware caret went
+
+A terminal application has two things it might call a cursor, and they are checked in
+different places. One is a *styled cell* — the reversed block a text field paints
+where the caret sits. That is part of the drawn frame, so `cellAt` sees it. The other
+is the terminal's own **hardware caret**, the one the operating system knows about: an
+input method editor (the software that turns a run of keystrokes into a Chinese,
+Japanese or Korean character) anchors its candidate popup to it, and a screen reader
+reports it as the insertion point. A view asks for that one with
+`frame.setCursorPosition(position)`, and it appears nowhere in the drawn frame at all.
+
+```scala
+pilot.typeText("ab").waitForIdle().assertCursorAt(2, 0)
+pilot.press("escape").waitForIdle().assertNoCursor()
+```
+
+`assertCursorAt(x, y)` and `assertNoCursor()` both return the pilot, so they chain like
+every other assertion here; `pilot.cursorPosition` is the raw `Option[Position]` behind
+them. `assertNoCursor()` is the half worth writing even when nothing seems to need it:
+a field that parks the caret while it has focus and never withdraws it leaves the
+terminal's own cursor sitting in a pane the user has since tabbed away from, and a
+screen reader goes on reporting that pane as the insertion point. Nothing in the drawn
+frame shows that, which is exactly why it needs its own assertion.
 
 The block hands back whatever the runner returned — `runWith` already returns
 `Either[RunnerError, Unit]`, so nothing has to be written to discard it. The pilot
@@ -243,6 +438,92 @@ This matters more than it looks for the animated widgets. An `orbitSpinner` OR-s
 dot masks so the ring never erodes, which means its **glyphs are identical at every
 moment** and the entire animation lives in the per-cell style — a glyph-only assertion
 would call it static.
+
+## Drive ticks from a clock you control
+
+An app with a tick rate ticks on wall-clock time, so a test about ticks either sleeps
+and hopes or polls and settles for "at least". `TerminalRunner` takes its clock as a
+parameter for exactly this reason, and `ManualClock` is that parameter:
+
+```scala
+val clock = ManualClock()
+val pilot = Pilot.start(Size(20, 3)) { backend =>
+  TerminalRunner(backend, RunnerConfig(tickRate = Some(50.millis)), clock.reading)
+    .run(onStart, handleEvent, render)
+}
+
+pilot.waitForIdle()
+pilot.advanceClock(clock, 50.millis)   // exactly one tick, and the frame it painted
+```
+
+`advanceClock` moves the clock and then waits for the frames the tick is expected to
+paint (`draws`, one by default; pass `0` for an app whose ticks paint nothing). Nothing
+in the test waits on real time, so a slow machine cannot turn one tick into two.
+
+One advance is **one tick at most**, however far it jumps. When the runner fires a tick
+it records the reading it fired at rather than adding a rate to the previous deadline,
+so a jump of three tick rates fires once and puts the next tick a whole rate later.
+Three ticks are three advances.
+
+This is a different clock from the animation one below. `ManualClock` decides when the
+runner believes a tick is due; `AnimationClock.freezeAt` decides where an animation has
+got to. A test about both pins both.
+## Render a view without a terminal
+
+Everything above runs an app. Sometimes there is nothing to run: you want the pixels a
+view *would* produce at a given size, from a plain unit test, or from an application's
+own "export what is on screen" command.
+
+```scala
+val buffer = Snapshot.render(Size(80, 24))(myView)
+println(BufferAssertions.text(buffer))
+```
+
+`Snapshot.render` composes one frame into a fresh `Buffer` with no runner, no backend
+and no event loop. It runs the same two passes a live frame does, in the same order —
+the responsive resolve, so a `responsive` node picks the branch for that size, and the
+focus decoration — so what comes back is what an app would paint, not an
+approximation. A test in `dsl.test` asserts exactly that against a live `Pilot` run,
+which is what stops the two from drifting apart.
+
+Two optional arguments: a `theme` (`Theme.Dark` when you do not say), and a
+`focusedKey` naming the element drawn as focused. `None` focuses the first focusable
+element, which is where a freshly started app puts focus, and a key that matches
+nothing falls back to the same place rather than failing.
+
+`Snapshot.renderInto(buffer, area, theme, focusedKey)(view)` is the same thing into a
+buffer you already own, for composing a view into part of a larger frame.
+
+What it is not is interactive or animated: there is no clock and no event loop, and
+reactive reads subscribe nothing, so a snapshot is a single still image. Drive
+anything time- or input-dependent through `Pilot` instead.
+
+## Capture frames outside tests
+
+Everything above reads frames through `Pilot` and `HeadlessBackend`, which exist for
+tests. A shipped application can watch its own frames too, through
+`RunnerConfig.onFrame`:
+
+```scala
+override def config: RunnerConfig =
+  RunnerConfig(onFrame = Some { frame =>
+    if frame.count % 100 == 0 then log.debug(frame.text)
+  })
+```
+
+The callback is handed a `CompletedFrame` — the cells that actually reached the
+terminal, the `area` they covered, and the same `count` the `Frame` carried. Its
+`buffer` is a snapshot, so keeping it is safe: the runner reuses one buffer between
+frames, and handing out the live one would give you a value that changes underneath
+you on the next frame. `frame.lines` and `frame.text` render it as plain text, with a
+wide grapheme taking one entry rather than one per column — that is the "export what
+is on screen" command, or the screen dump attached to a bug report.
+
+Two constraints. The body runs on the render thread, inside the frame it describes,
+so keep it short and do not block: no input is being read while it runs. And a body
+that throws is not absorbed — the run ends as `RunnerError.Handler`, exactly as a
+throwing `view` does. Leaving `onFrame` unset (the default) costs nothing at all: no
+snapshot is taken.
 
 ## Assert an animated frame
 

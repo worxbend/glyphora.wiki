@@ -35,6 +35,68 @@ Built-in widgets already route their width calculations through generated Unicod
 Character Database tables. `TextInput` and `TextArea` edit by grapheme cluster, so
 Backspace does not split combining sequences or emoji families.
 
+## Characters Unicode gives no single width
+
+A few hundred characters — the box-drawing set, Greek and Cyrillic letters, the arrow
+block, `±`, `×` — carry the East Asian Width property *Ambiguous*. A terminal configured
+for a Western locale draws them one column wide; one configured for a Chinese, Japanese
+or Korean locale draws the same characters two columns wide, because its font has
+full-width glyphs for them. Nothing your program sends chooses between the two, and
+nothing it receives reports which was chosen: the decision lives in the user's terminal
+settings.
+
+glyphora measures and lays out everything as one column, the Western answer, and that
+does not change — a widget and the buffer it clips against have to agree on every column,
+so there is exactly one number the renderer uses. What you can now ask for is the *other*
+answer, so your application can notice when the two will disagree:
+
+```scala
+import io.worxbend.tui.core.{CharWidth, WidthMode}
+
+CharWidth.of("─α")                          // 2 — what glyphora lays out with
+CharWidth.of("─α", WidthMode.Wide)          // 4 — what a CJK-locale terminal will show
+CharWidth.isAmbiguousCodePoint('─'.toInt)   // true
+
+span.widthIn(WidthMode.Wide)                // the same question for a Span, Line or Text
+line.widthIn(WidthMode.Wide)
+text.widthIn(WidthMode.Wide)
+```
+
+`widthIn(WidthMode.Narrow)` is exactly `width`, so the two never drift apart. The reason
+to care is that glyphora's own borders are made of ambiguous characters: under a CJK
+locale a bordered box is drawn wider than it was measured, and the mismatch shows as a
+border that runs past its pane. If your users work in those locales, compare the two
+numbers for the text you are about to draw and, where they differ, either use the ASCII
+border set or leave the extra columns free.
+
+## The terminal's own caret
+
+A widget's caret is a styled cell: visible to someone looking at the screen, and
+invisible to everything else. A screen reader announces the insertion point from the
+*terminal's* cursor, and an input method editor (the software that turns a run of
+keystrokes into a Chinese, Japanese or Korean character) anchors its candidate popup
+to the same place. Those two follow the terminal, not the paint.
+
+`Backend.setCursorPosition(position)` moves that terminal cursor, and
+`showCursor()` / `hideCursor()` decide whether it is drawn. They are separate calls
+on purpose: a background repaint can move the caret without flashing one at a user
+who is not typing. A backend that has no real terminal — `HeadlessBackend`, or a
+custom one — inherits a no-op default and records the request instead, which is what
+a test asserts against.
+
+`Backend.setCursorShape(shape)` picks what that terminal cursor looks like — DECSCUSR,
+`CSI n SP q`. The `CursorShape` cases are `Default`, `BlinkingBlock`, `SteadyBlock`,
+`BlinkingUnderline`, `SteadyUnderline`, `BlinkingBar` and `SteadyBar`. The affordance it
+exists for is a modal editor: a block cursor in command mode and a bar in insert mode is
+how a user knows which mode they are in without reading a status line.
+
+The shape is process-global terminal state rather than per-frame state, so set it when the
+mode changes rather than on every draw. `JLine3Backend` hands it back to the user's own
+configured shape when the app closes or is suspended with `Ctrl+Z`, and the shutdown-hook
+restore does the same, so a process killed mid-edit leaves no bar cursor behind in the
+shell it came from. A terminal that does not implement DECSCUSR ignores the request, so
+the call reports success whether or not anything visibly changed.
+
 ## Test the hard strings
 
 Include a small width corpus in custom widget tests:
@@ -96,6 +158,13 @@ ragged.
 This remains understandable in monochrome terminals and high-contrast modes.
 `Theme.HighContrast` is available when the application needs stronger separation.
 
+To check a pairing rather than assume it, `Color.contrastRatio(fg, bg)` returns the WCAG
+ratio — 4.5 is the AA threshold for normal text, 3 for large text and interface elements
+— and `Color.readableOn(bg)` picks whichever of black and white reads better on a
+computed background. See [Check that text will be
+readable](Layout-and-style#check-that-text-will-be-readable) for the two caveats that
+come with it.
+
 ## Offer a way to turn motion down
 
 Persistent animation is the accessibility hazard most terminal toolkits ignore. When
@@ -146,18 +215,39 @@ You never pick colors twice. Write the color you mean — including 24-bit
 
 ### What is detected
 
-`ColorDepth.detect()` reads four environment variables, in this order:
+`ColorDepth.detect()` reads the environment, in this order:
 
-1. **`NO_COLOR`** — set to any non-empty value, color is off entirely
-   ([no-color.org](https://no-color.org)). Text attributes still work: bold,
-   dim, italic, underline and reverse are emitted, only the color codes are dropped.
+1. **`NO_COLOR` and `CLICOLOR=0`** — either one turns color off entirely
+   ([no-color.org](https://no-color.org) and the
+   [CLICOLOR convention](https://bixense.com/clicolors/)); `NO_COLOR` counts when it is
+   set to any non-empty value, `CLICOLOR` only when it is exactly `0`. Text attributes
+   still work: bold, dim, italic, underline and reverse are emitted, only the color
+   codes are dropped.
 2. **`CLICOLOR_FORCE`** — set to anything other than empty or `0`, color is forced
-   back on, overriding `NO_COLOR` and overriding "output is not a TTY".
-3. **`COLORTERM`** — containing `truecolor` or `24bit` means the full 24-bit palette.
-4. **`TERM`** — containing `256` means the xterm-256 palette. Anything else falls back
-   to the classic sixteen named colors.
+   back on, overriding the two above and overriding "output is not a TTY". If the rest
+   of the environment would have said "no color at all", forcing gives you the classic
+   sixteen.
+3. **`TERM=dumb`** — a terminal that by convention understands no escape sequences, so
+   this resolves to `NoColor` before `COLORTERM` is even looked at. A `COLORTERM`
+   inherited from an outer terminal must not resurrect color here. The match is exact,
+   so a terminfo name that merely contains `dumb` is unaffected.
+4. **`COLORTERM`** — containing `truecolor` or `24bit` means the full 24-bit palette,
+   with two corrections for terminals that advertise color they cannot render:
+   - macOS `Terminal.app` (`TERM_PROGRAM=Apple_Terminal`) only gained 24-bit output in
+     build 465, so an older `TERM_PROGRAM_VERSION` — or one that cannot be read — is
+     capped at the 256 palette.
+   - Inside `screen` or `tmux` the multiplexer passes the outer terminal's `COLORTERM`
+     through whether or not it can honor it, so such a session is capped at 256 unless
+     its own `TERM` advertises direct color (`TERM=tmux-direct`,
+     `TERM=screen-truecolor`). Setting `COLORTERM=` empty forces the fallback instead.
+5. **`TERM`** — containing `256` means the xterm-256 palette. An unset or empty `TERM`
+   with no `COLORTERM` signal means `NoColor`: that is what output redirected into a
+   file looks like from inside the process. Anything else falls back to the classic
+   sixteen named colors.
 
-The resolved value is one of `ColorDepth.TrueColor`, `Ansi256`, `Ansi16` or `NoColor`.
+The resolved value is one of `ColorDepth.TrueColor`, `Ansi256`, `Ansi16`, `Monochrome`
+or `NoColor`. Nothing in the environment ever resolves to `Monochrome`; it is opt-in,
+described below.
 
 ### How a color degrades
 
@@ -166,6 +256,7 @@ The resolved value is one of `ColorDepth.TrueColor`, `Ansi256`, `Ansi16` or `NoC
 | `TrueColor` | emitted as-is |
 | `Ansi256` | nearest entry of the xterm-256 palette — the 24-step grayscale ramp for near-gray values, otherwise the 6×6×6 color cube |
 | `Ansi16` | nearest of the sixteen named colors (and a `Color.Indexed(n)` with `n >= 16` is approximated to RGB first, then reduced the same way) |
+| `Monochrome` | thresholded by Rec.709 relative luminance to `Color.Black` or `Color.White`; a foreground that lands on the same tone as its background is flipped to the opposite one, and `Modifiers.Reverse` remains the way to express a highlight |
 | `NoColor` | dropped; the cell keeps its attributes |
 
 Two RGB shades that are close together can therefore land on the *same* cell color at
@@ -188,11 +279,20 @@ per `run()`. Pinning it to `Ansi16` makes every RGB style in the app go through 
 reduction above, so the run you are looking at is the run a user on a plain `xterm`
 gets. `ColorDepth.NoColor` does the same for the `NO_COLOR` audience.
 
+`ColorDepth.Monochrome` is the rung between those two. It still emits color codes, but
+every color becomes black or white depending on how bright it is, so a selection drawn
+only as a background color stays visible instead of vanishing the way it does under
+`NoColor`. Pin it for a two-tone terminal, or to check that a black-and-white screen
+capture of a colorful app is still readable.
+
 From a shell, the same two checks without touching the code:
 
 ```bash
 NO_COLOR=1 ./mill examples.showcase.run       # attributes only, no color at all
 TERM=xterm COLORTERM= ./mill examples.showcase.run   # sixteen colors
+TERM=dumb ./mill examples.showcase.run        # no color codes at all
+TERM_PROGRAM=Apple_Terminal TERM_PROGRAM_VERSION=440 COLORTERM=truecolor \
+  ./mill examples.showcase.run                # 256 colors, not 24-bit
 ```
 
 Test at least one sixteen-color environment and one true-color terminal before

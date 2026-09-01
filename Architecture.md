@@ -53,7 +53,8 @@ maximum-stability tier everything else builds on:
   Database by `tools/generate-width-table.py`.
 - **Layout**: `Constraint` (`Length`/`Percentage`/`Ratio`/`Min`/`Max`/`Fill`) and the
   `Layout.split` solver, plus `split2`…`split5`, which hand back a tuple so a
-  statically known arity is destructured instead of indexed.
+  statically known arity is destructured instead of indexed, and `splitWithSpacers`,
+  which additionally returns the gap rectangles between and around the segments.
 - **Widget traits**: `Widget`, `StatefulWidget[S]`. `Widget` has exactly one abstract
   method, `render(area: Rect, buffer: Buffer): Unit`, so Scala's SAM conversion means a
   **plain lambda is a complete widget** — there is no trait to implement, no base class,
@@ -93,7 +94,49 @@ val buffer = Buffer(Rect(0, 0, 20, 3))
 val (titleArea, body) = Layout.vertical(1, Constraint.fill).split2(buffer.area)
 buffer.setString(titleArea.x, titleArea.y, "Title", Style.Default.bold.withFg(Color.Cyan))
 buffer.setString(body.x, body.y, "Body", Style.Default)
+
+// blank a rectangle in one style — this is how an overlay stops the content underneath
+// showing through, instead of hand-writing a loop per widget
+buffer.fill(body, Cell(" ", Style.Default.withBg(Color.Black)))
+// Buffer.filled(area, cell) is the same thing as a constructor, for a layer that starts opaque
+
+// patch the style of a rectangle without knowing which symbols are in it — a selection
+// highlight, a focus tint, a disabled overlay. setStyle replaces it, mapStyle derives it
+// from whatever each cell already had
+buffer.setStyle(titleArea, Style.Default.reverse)
+buffer.mapStyle(body)(_.dim)
 ```
+
+A widget laying a row out as a run of segments passes a column budget as a fifth
+argument. `setString(x, y, text, style, maxWidth)` stops at whichever comes first, the
+budget or the area's right edge, and answers how many columns it actually wrote — so
+the next segment starts at `x + answer` with no second measurement of the text:
+
+```scala
+var column = row.x
+Seq("Name", " · ", "Value").foreach { segment =>
+  column += buffer.setString(column, row.y, segment, Style.Default, row.right - column)
+}
+```
+
+The answer can be one less than the budget: a two-column grapheme that would only half
+fit is dropped whole rather than split, because a terminal handed half of one draws it
+across the column beyond the budget.
+
+Text that carries styling of its own is a `Line` — a sequence of `Span`s, each with its
+own `Style` — and `setLine(x, y, line, maxWidth, baseStyle)` writes one, sharing a single
+column budget across the spans and answering the columns written, exactly as `setString`
+does. Each span's style is layered over `baseStyle`, so the base supplies whatever a span
+says nothing about; `setSpan` is the same for one span alone.
+
+```scala
+val status = Line(Seq(Span("ready", Style.Default.withFg(Color.Green)), Span(" · 3 replicas", Style.Default)))
+val used   = buffer.setLine(row.x, row.y, status, row.width, Style.Default.withBg(Color.Black))
+```
+
+The line is written where it is told and nowhere else: centring or right-aligning it
+inside a wider area is a layout decision, made by the widget drawing it through
+`Alignment`, not by the buffer.
 
 ## tui-terminal
 
@@ -102,7 +145,73 @@ The terminal backend layer. Everything above (`tui-runtime`, widgets, DSL) talks
 
 - **`Backend`** — raw mode, alternate screen, cursor visibility, mouse capture,
   diff-based `draw(buffer)`, `readEvent(timeout)`. All fallible operations return
-  `Either[BackendError, A]`.
+  `Either[BackendError, A]`. A second group of operations is optional: `setTitle`
+  (the window or tab title), `clearRegion(ClearType)` (erase the whole display, or
+  only from the cursor down, or only the current line — what an app that does not own
+  the whole screen needs), `requestFullRedraw()` (throw away the diff baseline, so the
+  next frame repaints every cell — the recovery path when something other than this
+  app wrote to the terminal), `copyToClipboard`, `suspend`, `printAbove` and
+  `insertBefore(height, widget)` (the same durable scrollback output, drawn by a widget
+  so that it keeps its styling). Each has
+  a default body that succeeds and does nothing, so a backend can implement as much or
+  as little of it as its device supports.
+- **`Backend`** — raw mode, alternate screen, cursor visibility **and position**,
+  mouse capture, diff-based `draw(buffer)`, `readEvent(timeout)`. All fallible
+  operations return `Either[BackendError, A]`.
+  `setCursorPosition(position)` parks the terminal's *own* caret on a cell. That
+  caret is not the highlighted block a text widget paints: it is the one an input
+  method editor (the software that turns keystrokes into a Chinese, Japanese or
+  Korean character) anchors its candidate popup to, and the one a screen reader
+  reports as the insertion point. Position and visibility are separate calls, so a
+  repaint can move the caret without flashing it. Call it *after* `draw` — a frame
+  flush is a stream of cursor moves and would walk away from a caret parked before
+  it.
+  `appendLines(n)` scrolls the screen up by `n` rows, pushing the top rows into the
+  terminal's scrollback and leaving `n` blank rows at the bottom. It is the primitive
+  an *inline* viewport is built from — a UI that lives below the shell prompt on the
+  primary screen instead of taking over the terminal — and it is meaningless on the
+  alternate screen, which has no scrollback.
+  `setCursorBlink(blinking)` says whether that caret blinks (the DECSET 12 terminal
+  mode) — a form can blink it in the field being typed into and hold it steady while
+  the app is idle. It is cosmetic and best-effort in the strongest sense: terminals
+  that do not implement the mode ignore it, some encode blink into the cursor shape
+  instead, and some users switch it off on purpose, so nothing's correctness may
+  depend on it. Blinking is the terminal's own default, so `JLine3Backend` puts it
+  back on the way out — but only when the app was the one that turned it off, because
+  re-enabling it unasked would overwrite the preference of a user who runs a steady
+  caret.
+  `requestSize(size)` asks the emulator to resize its own text area. It is named for
+  the asymmetry with the read-only `size`: asking is not getting. Most emulators
+  disable window manipulation by default and ignore the request silently, the ones
+  that honour it clamp it to the screen, and a tiling window manager overrules both.
+  `size` and `Event.Resize` therefore stay the only truth about how big the terminal
+  is — never wait for a resize event that may never arrive.
+  `scrollRegionUp(rows, lines)` and `scrollRegionDown` ask the terminal to shift a
+  band of rows itself. Scrolling a forty-row list by one costs, through the ordinary
+  frame diff, forty rows of changed cells — every row now holds what the row below it
+  held. The terminal can do it with one escape sequence (DECSTBM to confine scrolling
+  to the band, then SU or SD), leaving the application only the row newly exposed at
+  the end. `RowRange(top, bottom)` names the band; both ends are inclusive and
+  zero-based, matching the sequence. Two caveats: rows leaving the top of a *region*
+  are discarded rather than entering the terminal's scrollback (that is what
+  `appendLines` is for), and the backend adjusts its own diff baseline to match, which
+  is what makes the saving real rather than theoretical. Unlike the other optional
+  operations these two default to a `BackendError.UnsupportedTerminal` failure rather
+  than a silent success, because the caller's fallback is to repaint the rows itself
+  and a no-op claiming success would leave stale rows on screen.
+  `queryCursorPosition(timeout)` asks the terminal where its cursor currently is, by
+  writing a Device Status Report (`ESC[6n`) and reading the reply. It is a round trip
+  on the same stream the user's keystrokes travel on, so it must run on the render
+  thread, keys typed while it is in flight are held and delivered by the following
+  `readEvent` calls in order rather than dropped, and a terminal that does not
+  implement the report simply never answers — which is why there is a timeout and why
+  the failure is `UnsupportedTerminal` rather than an I/O error. It exists for
+  anchoring an inline viewport: an app drawing below the shell prompt has to know
+  which row the prompt left the cursor on, or it paints over the user's scrollback. It
+  too defaults to a failure rather than a guess, because a guessed origin is precisely
+  the wrong answer.
+  All the others are defaulted no-ops on the trait, so a backend written before they
+  existed still compiles.
 - **`JLine3Backend`** — the production implementation over `org.jline:jline-terminal`
   and `org.jline:jline-terminal-jni` 3.30.x, pinned. Those two rather than the
   `org.jline:jline` bundle: this layer uses four JLine types and never asks JLine to
@@ -110,7 +219,9 @@ The terminal backend layer. Everything above (`tui-runtime`, widgets, DSL) talks
   weight in every downstream POM and every native image.
   Keeps a snapshot of the last flushed frame and writes only changed cells,
   batched into one ANSI string per frame, with OSC 8 hyperlink transitions.
-- **`InputDecoder`** — ANSI/CSI/SS3/SGR-mouse decoder, injected with a plain
+- **`InputDecoder`** — ANSI/CSI/SS3/SGR-mouse decoder, including the DECKPAM
+  application keypad (`ESC O p`…`ESC O y` and friends, which is what the numeric
+  keypad sends under tmux's `xterm-keys`), injected with a plain
   `read(timeoutMillis) => Int` function so it is fully unit-tested without a TTY.
   The two key vocabularies it decodes into — the kitty keyboard protocol's code
   points (`KittyKeys`) and the legacy `CSI n ~` numbers (`CsiKeys`) — are separate
@@ -118,6 +229,36 @@ The terminal backend layer. Everything above (`tui-runtime`, widgets, DSL) talks
 - **`FrameEncoder`** — the pure buffer-diff-to-ANSI step `JLine3Backend.draw` uses.
   It takes the previous and the next frame and returns one string, so the
   cursor/style/hyperlink carry-over rules are unit-tested without a terminal.
+  It is also the one place that decides when a frame cannot be described as a
+  difference at all: `Buffer.diff` requires both frames to share an origin and a
+  width, and after a resize — where the grid the old frame described no longer
+  exists — the encoder calls `Buffer.emitAll` on the new frame to repaint every
+  cell instead. Splitting the two apart matters because `diff` used to answer a
+  shape mismatch by quietly repainting, which meant a caller who really had passed
+  the wrong buffer got a full repaint on every frame rather than an error.
+
+  `Buffer.diff` also takes an optional third argument, `clearEmojiTrailingCell`. A
+  cluster containing U+FE0F — the variation selector that asks for a character's
+  colourful emoji form, as in `❤️` — is two columns wide by the Unicode rules
+  glyphora measures with, so the buffer reserves the column to its right and never
+  repaints it on its own: drawing the glyph covers both halves. Terminals that draw
+  such a sequence in a single column leave whatever an earlier frame put in that
+  reserved column on screen beside the emoji. Setting the flag emits a blank into
+  it, in the emoji's own style so a background fill stays continuous. It is off by
+  default and belongs to a backend rather than to the buffer, because the opposite
+  artifact is equally real: on a terminal that does draw both columns, that blank
+  clips the glyph's right half.
+
+  Style is written in two forms. The first painted cell of a frame gets the
+  *absolute* sequence — one that opens with `ESC[0`, a reset — so no attribute the
+  terminal was left holding by the previous frame, the shell or a subprocess can
+  leak into this one. Every later style change on the same frame gets only the
+  attributes that actually moved: two neighbouring runs that share their colours
+  and differ in the bold flag cost `ESC[1m`, not a restatement of both truecolour
+  selectors. Where a change cannot be undone safely — a styled underline going
+  away, an underline colour returning to the terminal default; both need escape
+  codes that several emulators do not implement — the encoder falls back to the
+  absolute form for that run.
 - **`HeadlessBackend`** — in-memory backend for the `Pilot` end-to-end test harness.
 
 The trait is deliberately JLine-free: a fake backend can implement it without
@@ -149,6 +290,28 @@ The mid-level framework tier:
   terminal setup/teardown, diff-driven redraws, tick emission, resize handling.
 - **`Stopwatch` / `Timer` / `TickDriven`** — caller-owned tick clocks, the thing
   that supplies the `elapsed` `tui-core`'s motion values are pure functions of.
+
+### Frame numbers
+
+Every `Frame` carries a `count`: how many frames this runner composed before it. The
+first frame of a run is `0` and the number goes up by one per composed frame — a frame
+whose contents the backend's diff turned into no output at all still used its number.
+There are two sanctioned uses. Doing expensive work only occasionally:
+
+```scala
+if frame.count % 30 == 0 then refreshExpensivePanel()
+```
+
+and labelling a frame in a debug overlay:
+
+```scala
+frame.renderWidget(Paragraph(s"frame ${frame.count}"), debugArea)
+```
+
+It is deliberately *not* a clock. A frame rate depends on the terminal, so an animation
+driven off `count` runs at one speed over SSH and another locally. Time-to-position
+arithmetic has one owner, `core.Progress` (and the `Tween`/`Spring` values built on it),
+which take a real elapsed duration — see [Motion](Motion).
 
 `tui-dsl` adds `AnimationClock` on top of these: a signal of elapsed time republished
 each tick, which the animated elements read. Because that read is tracked, a view
