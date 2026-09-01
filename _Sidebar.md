@@ -41,6 +41,7 @@
 ## Ship with confidence
 
 - [Testing](Testing)
+- [Performance](Performance)
 - [Native binaries](Native-binaries)
 - [Troubleshooting](Troubleshooting)
 - [FAQ](FAQ)

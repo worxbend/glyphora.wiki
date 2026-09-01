@@ -355,6 +355,10 @@ The dashed sets keep the solid corners of their weight, because a dashed corner 
 not exist and the eye only reads a broken run of dashes as a line when its ends are pinned
 down.
 
+You do not have to pick `Ascii` by hand for a terminal that needs it. `BorderType.Ascii`
+is what every other set degrades to under a theme whose glyph ceiling has been lowered —
+see [Degrading to ASCII](Unicode-and-accessibility#degrading-to-ascii).
+
 When none of those is the frame you want, `borderSet` takes the eight glyphs directly and
 wins over `borderType`:
 
@@ -435,6 +439,29 @@ Two Unicode characters exist purely to control this, and both are honoured:
   up with the number alone at the end of a row.
 - `U+200B` ZERO WIDTH SPACE draws nothing but permits one, which is how Thai, Japanese and
   long URLs mark a place a wrapper may break.
+
+### Which blanks a wrapping mode keeps
+
+The three wrapping modes break lines identically and differ in one decision only: what
+happens to the blanks at the head of a row. That decision has no universal answer, because
+it depends on whether the caller's indentation carries meaning. Wrapping `"  * a long
+bullet"` at width 10 shows all three:
+
+| Mode | Rows drawn | Keeps |
+| --- | --- | --- |
+| `Overflow.Wrap` | `  * a long` / `bullet` | the line's own indent; drops the blank the break landed on |
+| `Overflow.WrapTrimmed` | `* a long` / `bullet` | nothing — every row starts flush against the left edge |
+| `Overflow.WrapPreserved` | `  * a long` / ` bullet` | everything, so the break's blank re-indents the next row |
+
+Pick `Overflow.Wrap` for a document whose indentation is structure and whose breaks are
+incidental, which is nearly always. Pick `Overflow.WrapTrimmed` for prose that arrived with
+an indent the layout, not the text, should decide. Pick `Overflow.WrapPreserved` when a
+blank is data rather than spacing and dropping one would misrepresent the source. A run of
+blanks that would leave the word after it no room on the row is dropped even under
+`Overflow.WrapPreserved`, because keeping it would cost a row that shows nothing.
+
+`Paragraph.heightAt(width)` counts the rows the chosen mode actually draws, so a wrapping
+paragraph and the layout that sized it never disagree.
 
 The classification lives in `io.worxbend.tui.core.LineBreaks` (`isBreakingSpace`,
 `isZeroWidthBreak`, `endsWithZeroWidthBreak`) next to `CharWidth`, so any code that wraps
@@ -558,10 +585,10 @@ reserved on every row, counted in terminal columns rather than in characters, so
 two-column marker such as `"▶ "` gives up two columns of text and nothing shifts sideways
 when the selection moves.
 
-An item in a list is either a plain `String` or a styled `Line`, and the two may be mixed
-in the same call. A plain string is drawn in the element's own style; a `Line` carries its
-own — that is how one row goes red while the rest stay as they were, without splitting the
-list in two:
+An item in a list is a plain `String`, a styled `Line`, or a whole `Text`, and the three
+may be mixed in the same call. A plain string is drawn in the element's own style; a `Line`
+carries its own — that is how one row goes red while the rest stay as they were, without
+splitting the list in two:
 
 ```scala
 list(
@@ -573,6 +600,27 @@ list(
   selected,
 ).highlightSymbol("▶ ")
 ```
+
+A `Text` item is how one entry takes several rows — a title with a dimmed subtitle under
+it being the usual reason. Everything the list counts still counts *items*, not rows: one
+press of Down moves past the whole block, and the scroll offset is an item index.
+
+```scala
+list(
+  Seq[String | Line | Text](
+    Text(Seq(Line.raw("deploy"), Line(Seq(Span("finished 4m ago", Style.Default.dim))))),
+    "rollback",
+  ),
+  selected,
+)
+```
+
+An entry that occupies more rows than the pane has left is drawn from its top and cut off
+at the bottom edge, so it is never hidden entirely. The `> ` marker points at the item, so
+it is drawn on the entry's first row only; pass `repeatHighlightSymbol = true` to
+`ListView` for a marker on every row of the selection instead, which suits an entry whose
+rows are a list of their own. An empty `Text` still takes one blank row, because an item
+that drew nothing could still be selected and an invisible selection is worse than a blank.
 
 A list normally starts at the top row of its area and grows downward, so a list with
 three entries in a ten-row pane leaves seven blank rows underneath it. A chat transcript
@@ -1053,6 +1101,28 @@ chart(
 A pane too narrow to spare the gutter drops the labels rather than the plot, so a chart
 squeezed into a small pane stays a chart instead of becoming a column of numbers.
 
+`xLabels` and `yLabels` name positions *along* an axis rather than the axis itself —
+timestamps, dates, category names. They are spread across the axis rather than placed at
+data coordinates: the first sits at the axis origin, the last at the far end, and any in
+between fall on their own even share of the extent, so three labels read as start, middle
+and end of the range.
+
+```scala
+chart(
+  Seq(Dataset("throughput", points)),
+  xBounds = (0.0, 60.0),
+  yBounds = (0.0, 100.0),
+  xLabels = Seq("0s", "30s", "60s"),
+  yLabels = Seq("0", "50", "100"),
+)
+```
+
+The x labels take one row from the plot, under the axis and above the x title if there is
+one. The y labels are right-aligned in the same gutter `showLabels` uses and *replace* its
+two bound numbers, because an axis labelled twice is an axis labelled neither way. A label
+with no room for it is left out rather than cut down — half of `2026-09-01T12:00` is not a
+shortened timestamp, it is a different one, and nothing on screen would say so.
+
 The numbers say how much; `xTitle` and `yTitle` say of what. Each takes a row of its own
 — the y title above the plot, the x title below the axis — rather than being written over
 the data, so a title can never hide a point. An area with no rows to spare for them draws
@@ -1084,6 +1154,29 @@ chart(
   showLegend = true,
 )
 ```
+
+A `Dataset` can also pick its own drawing surface. `resolution` and `marker` on a dataset
+override the chart-wide pair for that one series, so a braille line and a cell-resolution
+scatter can share one plot — a difference that survives a monochrome terminal, which colour
+alone does not:
+
+```scala
+chart(
+  Seq(
+    Dataset("signal", signal, resolution = Some(CanvasResolution.Braille)),
+    Dataset("samples", samples, graphType = GraphType.Scatter, marker = Some("*")),
+  ),
+  xBounds = (0.0, 80.0),
+  yBounds = (0.0, 100.0),
+)
+```
+
+Series that end up on the same surface are drawn together in one pass; series on different
+surfaces are drawn in separate passes, in the order those surfaces first appear in the
+sequence, so where two of them claim the same cell the later one wins. That order is fixed
+rather than left to a hash, because two runs of the same chart disagreeing about which
+series is on top would be a frame no test could pin down. A chart whose datasets override
+nothing is still exactly one pass, drawing exactly what it always drew.
 
 The key is painted over the plot, so it costs the data no space — but only while it
 stays small. The widget-level `Chart` carries `hiddenLegendConstraints`, a pair of
@@ -1237,6 +1330,34 @@ selection region, a heat cell. It is a separate shape rather than a flag on
 
 All three fill by scanline on the canvas's own dot grid, so the fill is solid at every
 resolution and costs one paint per dot rather than one per guessed step.
+
+`Shape.WorldMap()` paints the world's coastlines. Its coordinates are geographic —
+longitude from −180 to 180 on x, latitude from −90 to 90 on y — so the canvas has to be
+given those same bounds, or the coastlines land somewhere no map has them:
+
+```scala
+canvas((-180.0, 180.0), (-90.0, 90.0))(
+  Shape.WorldMap(MapResolution.High),
+  Shape.Points(Seq((-0.13, 51.51), (139.69, 35.69)), Style.Default.fg(Color.Yellow)),
+).braille
+```
+
+The projection is plate carrée — longitude straight onto x, latitude straight onto y —
+which is what the raw coordinates give and all a terminal, whose cells are already twice
+as tall as they are wide, can honestly claim. A narrower window works the way it does for
+every other shape: bounds of `(-11.0, 32.0)` and `(35.0, 72.0)` draw Europe filling the
+pane and clip everything else away.
+
+`MapResolution` picks how densely the outline is sampled: `Low` (the default) is about a
+thousand points, `High` about five thousand. They are the same coastlines at two
+densities, so the map does not change shape between them. Pair `High` with
+`CanvasResolution.Braille` on a large pane, where each cell carries eight dots and the
+lower-detail outline starts to look polygonal; leave the default anywhere smaller, where
+the extra points cost four times the drawing to produce the same picture.
+
+The coordinates themselves live in a generated file, `WorldTable.scala`, built by
+`tools/generate-world-table.py` from the public-domain dataset behind every terminal world
+map. Do not edit it by hand.
 
 ### Canvas resolution
 
